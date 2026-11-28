@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .  # always builds from the working tree; released images live at ghcr.io/inspectorg4dget/school-selection
+    ports:
+      - "8501:8501"
+    volumes:
+      - school-data:/app/DataFiles  # SQLite cache persists across container runs
+    restart: unless-stopped
+
+volumes:
+  school-data:
+    name: school-data  # fixed name, so `docker run -v school-data:...` and compose share the same cache

@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  pull_request:  # PR opened, reopened, or a new commit pushed to it
+    types: [opened, synchronize, reopened]
+  push:  # merges to main
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:  # a newer commit on the same PR/branch cancels the superseded run
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.suite.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false  # report unit and live results independently
+      matrix:
+        suite:
+          - {name: Unit tests, marker: "not live"}
+          - {name: Live tests (real NYC services), marker: "live"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        run: pipx install poetry==2.5.2
+      - name: Install dependencies (hash-pinned lockfile)
+        run: poetry install --no-interaction  # poetry.toml puts the virtualenv in .venv/
+      - name: Run tests
+        run: .venv/bin/pytest -m "${{ matrix.suite.marker }}" -rA 2>&1 | tee pytest.log
+      - name: Report test status
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.suite.name }}"
+            echo '```'
+            tail -n 40 pytest.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
