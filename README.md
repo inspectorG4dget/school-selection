@@ -24,6 +24,34 @@ poetry install                      # creates .venv/ in the project and installs
 No API keys are needed. The first search in a new area takes about a minute while school locations and Snapshots are
 downloaded; after that everything comes from the local cache in `DataFiles/schools.db`.
 
+## Docker
+
+```bash
+docker compose up --build           # builds from the working tree, serves http://localhost:8501
+```
+
+or, without Compose:
+
+```bash
+docker build -t school-selection .
+docker run -p 8501:8501 -v school-data:/app/DataFiles school-selection
+```
+
+The cache lives in the named volume `school-data` (shared by both commands), so it survives `docker compose down`,
+`docker run --rm` and image upgrades. To start from an empty cache, run `docker volume rm school-data` (or press
+**Refresh data** in the app). The container runs as a non-root user and reports health via Streamlit's
+`/_stcore/health`.
+
+**Released images.** Every merge to `main` that passes all checks is published as release `vN` (serial integers from
+`v0`), both on GitHub Container Registry for `amd64` and `arm64` and as `docker load`-able tarballs attached to the
+[GitHub Release](https://github.com/inspectorG4dget/school-selection/releases):
+
+```bash
+docker run -p 8501:8501 -v school-data:/app/DataFiles ghcr.io/inspectorg4dget/school-selection:latest   # or :vN
+```
+
+The running version is in the image label `org.opencontainers.image.version` and the `APP_VERSION` environment variable.
+
 ## Using the app
 
 **Address search.** Start typing an address at the top; suggestions come from NYC GeoSearch. Pick one to run the search.
@@ -93,7 +121,10 @@ snapshot.py       Snapshot index, metric definitions from the layout metadata, v
 ranking.py        Non-dominated sorting, median imputation, city-average badge, per-tab ranking
 db.py             SQLite fetch cache (DataFiles/schools.db)
 tests/            pytest suite
-DataFiles/        Local cache (git-ignored)
+DataFiles/        Local cache (git-ignored; a named volume in Docker)
+Dockerfile        Multi-stage image: Poetry-installed .venv, non-root user, health check
+compose.yaml      One-command run with the school-data volume
+.github/          CI/release workflow and Dependabot config
 ```
 
 ## Tests
@@ -106,6 +137,16 @@ DataFiles/        Local cache (git-ignored)
 GitHub Actions (`.github/workflows/tests.yml`) runs both suites as separate checks when a PR is opened or reopened, on
 every new commit to an open PR, and again on each merge to `main`. Results appear as PR checks, in each run's summary,
 and in the badge above.
+
+The same workflow builds the Docker image for `amd64` and `arm64`, starts the `amd64` image and checks that it becomes
+healthy and that its cache persists across containers. On `main`, once every check passes, the `release` job publishes
+those exact images as the next `vN` (highest existing `vN` tag + 1, or `v0`): a GitHub Release with auto-generated notes
+and the image tarballs, plus `ghcr.io/inspectorg4dget/school-selection:vN` and `:latest`. It uses the built-in
+`GITHUB_TOKEN`, so no secrets are needed. New GHCR packages are private: after the first release, make it public under
+the package's *Package settings → Change visibility* if anyone should be able to pull without logging in.
+
+Dependabot (`.github/dependabot.yml`) opens weekly PRs for the base-image digest, the pinned actions and the Python
+dependencies, grouping minor and patch updates per ecosystem.
 
 ## License
 
