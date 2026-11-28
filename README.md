@@ -1,5 +1,7 @@
 # NYC School Selection
 
+[![Tests](https://github.com/inspectorG4dget/school-selection/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/inspectorG4dget/school-selection/actions/workflows/tests.yml)
+
 A Streamlit app that finds the NYC public and charter schools around an address and sorts them into quality tiers using
 the city's School Quality Snapshot data.
 
@@ -100,6 +102,10 @@ DataFiles/        Local cache (git-ignored)
 .venv/bin/pytest            # unit tests (offline)
 .venv/bin/pytest -m live    # end-to-end smoke tests against the real NYC services
 ```
+
+GitHub Actions (`.github/workflows/tests.yml`) runs both suites as separate checks when a PR is opened or reopened, on
+every new commit to an open PR, and again on each merge to `main`. Results appear as PR checks, in each run's summary,
+and in the badge above.
 
 ## License
 
