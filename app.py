@@ -1,0 +1,461 @@
+"""Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
+import concurrent.futures
+import html
+
+import pydeck as pdk
+import shapely
+import shapely.geometry
+import streamlit as st
+import streamlit_searchbox
+
+import db
+import geocode
+import geometry
+import ranking
+import schoolSearch
+import snapshot
+
+SCHOOL_TYPES = {"DOE": "DOE", "Charter": "Charter", "District 75": "D75", "Transfer": "Transfer",  # checkbox -> type code
+                "Pre-K Center": "PKC", "Community Early-Ed (NYCEEC)": "NYCEEC"}
+DEFAULT_TYPES = {"DOE", "Charter", "Pre-K Center"}
+GRADE_BANDS = {"EL (EarlyLearn, infant–toddler)": ["EL"], "3K": ["3K"], "Pre-K": ["PK"], "K": ["0K"],  # checkbox -> codes
+               "Grades 1–5": ["01", "02", "03", "04", "05"], "Grades 6–8": ["06", "07", "08"],
+               "Grades 9–12": ["09", "10", "11", "12"], "SE (special-education seats)": ["SE"]}
+BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-education seats)": None}  # others: elementary
+LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
+DISTRICT_COLOR = [30, 90, 200]
+TIER_COLORS = [[26, 152, 80], [102, 189, 99], [166, 217, 106], [254, 224, 139], [253, 174, 97], [244, 109, 67], [215, 48, 39]]
+UNRANKED_COLOR = [150, 150, 150]
+SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
+                "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
+                "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
+                "val_attendance_k3_all": "Attendance",
+                "val_ord_standard_ela": "ELA growth percentile", "val_ord_standard_math": "Math growth percentile",
+                "subcat_pp_ip_ile": "Instruction survey (% positive)"}
+HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
+SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
+NYC_VIEW = pdk.ViewState(latitude=40.70, longitude=-73.95, zoom=10)  # all five boroughs
+TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
+TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
+COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
+                  "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
+WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
+
+
+@st.cache_resource(show_spinner="Loading district and zone boundaries…")
+def loadLayers():
+    """Load every polygon layer once: GeoJSON features, shapely shapes, and for zones the district each lies in."""
+    answer = {layer: {"features": schoolSearch.polygons(layer)} for layer in schoolSearch.LAYERS}
+    for layer in answer.values():
+        layer["shapes"] = geometry.toShapes(layer["features"])
+    districts = answer["district"]
+    districts["numbers"] = [int(f["properties"]["SCHOOLDIST"]) for f in districts["features"]]
+    for level in LEVEL_COLORS:
+        answer[level]["districts"] = geometry.districtOf(answer[level]["shapes"], districts["shapes"], districts["numbers"])
+    return answer
+
+
+@st.cache_data(show_spinner="Loading the school directory…")
+def loadDirectory():
+    """Return every school in the schoolsearch.schools.nyc directory."""
+    return schoolSearch.schools()
+
+
+@st.cache_data(show_spinner=False)
+def loadSnapshotMeta(year):
+    """Return the Snapshot index grouped by location code (e.g. K289 -> its rows) and the metric definitions per layout."""
+    index = {}
+    for row in snapshot.schoolIndex(year):
+        index.setdefault(row["dbn"][2:], []).append(row)
+    return index, snapshot.metricDefinitions(year)
+
+
+def hasSchool(feature):
+    """True for zones that belong to a school (zones with a blank DBN are parks or 'citywide choice' areas)."""
+    dbn = feature["properties"].get("DBN")
+    return dbn is not None and dbn.strip() != ""
+
+
+def byDistrict(items, numbers):
+    """Return the items (district features or shapes, in layer order) whose district number is in numbers."""
+    return [item for item, n in zip(items, loadLayers()["district"]["numbers"]) if n in numbers]
+
+
+def findArea(lat, lon, tolerance, levels, includeNeighbors=False):
+    """
+    Locate the address's district and zones and their neighbours.
+    :param lat: float. address latitude
+    :param lon: float. address longitude
+    :param tolerance: float. metres two boundaries may be apart and still count as touching
+    :param levels: set of str. zone levels to resolve (elementary, middle, high)
+    :param includeNeighbors: bool. False keeps only the address's own district (zones touching its zone still count)
+    :return: dict with district number, neighbour district numbers, union shape and per-level zone indices; None outside NYC
+    """
+    layers, point = loadLayers(), shapely.geometry.Point(lon, lat)
+    districts = layers["district"]
+    mine = geometry.containing(districts["shapes"], lat, lon)
+    if mine is None:
+        return None
+    mine = districts["numbers"][mine]
+    myShape = shapely.union_all(byDistrict(districts["shapes"], {mine}))  # a district may consist of several polygons
+    neighbors = {districts["numbers"][i] for i in geometry.neighbors(districts["shapes"], myShape, tolerance)} - {mine}
+    neighbors = neighbors if includeNeighbors else set()
+    answer = {"district": mine, "neighbors": neighbors, "zones": {},
+              "union": shapely.union_all(byDistrict(districts["shapes"], neighbors | {mine}))}
+    for level in levels:
+        zones = layers[level]
+        pairs = enumerate(zip(zones["features"], zones["shapes"]))
+        myZone = next((i for i, (f, s) in pairs if hasSchool(f) and s.covers(point)), None)
+        if myZone is None:
+            continue  # no zone of this level at the address (e.g. districts with middle-school choice)
+        touching = geometry.neighbors(zones["shapes"], zones["shapes"][myZone], tolerance)
+        answer["zones"][level] = {"mine": myZone,
+                                  "neighbors": {i for i, f in enumerate(zones["features"]) if i != myZone and hasSchool(f)
+                                                and (i in touching or zones["districts"][i] in neighbors)},
+                                  }
+    return answer
+
+
+def gradeLabel(code):
+    """Human-readable grade code: 0K -> K, 05 -> 5, others unchanged."""
+    return "K" if code == "0K" else code.lstrip("0") if code.isdigit() else code
+
+
+def partialBands(grades, bands):
+    """Return the selected multi-grade bands the school covers only in part (drives the ⚠️ marker)."""
+    return [b for b in bands if len(GRADE_BANDS[b]) > 1 and set(GRADE_BANDS[b]) & grades and not set(GRADE_BANDS[b]) <= grades]
+
+
+def parallel(function, items):
+    """Map function over items with a small thread pool (I/O-bound cache misses), preserving order."""
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        return list(pool.map(function, items))
+
+
+def locateSchool(school):
+    """Return (lat, lon) from NYC GeoSearch, falling back to the directory's own (Web Mercator) point if GeoSearch fails."""
+    found = geocode.geocode(geocode.schoolAddress(school))
+    return (found["lat"], found["lon"]) if found is not None else schoolSearch.mercatorToLatLon(school["x"], school["y"])
+
+
+def candidates(area, types, bands):
+    """
+    Schools of the selected types serving any selected grade, located inside the address's district or a neighbour.
+    :return: list of dict. directory records with lat, lon, gradeSet and partial (bands only partly served) added
+    """
+    codes = {c for b in bands for c in GRADE_BANDS[b]}
+    answer = [{**s, "gradeSet": set(s["grades"].split(","))} for s in loadDirectory() if s["type"] in types]
+    answer = [s for s in answer if s["gradeSet"] & codes]
+    box = shapely.geometry.box(*area["union"].bounds).buffer(0.01)  # cheap pre-filter on directory points before geocoding
+    answer = [s for s in answer if box.covers(shapely.geometry.Point(*reversed(schoolSearch.mercatorToLatLon(s["x"], s["y"]))))]
+    for s, (lat, lon) in zip(answer, parallel(locateSchool, answer)):
+        s["lat"], s["lon"], s["partial"] = lat, lon, partialBands(s["gradeSet"], bands)
+    return [s for s in answer if area["union"].covers(shapely.geometry.Point(s["lon"], s["lat"]))]
+
+
+def rankSchools(schools, year):
+    """
+    Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
+    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts)
+    """
+    index, definitions = loadSnapshotMeta(year)
+    reports = [(s, row) for s in schools for row in index.get(s["locationCode"], [])]
+    datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]), reports)
+    entries, reported = {}, set()
+    for (s, row), data in zip(reports, datas):
+        for tab in snapshot.TABS.get(row["school_type"], []) if data else []:
+            entries.setdefault(tab, []).append({"school": s, "row": row, "data": data, "tab": tab})
+            reported.add(s["locationCode"])
+    tabs, unranked = {}, {s["locationCode"]: s for s in schools if s["locationCode"] not in reported}
+    for tab in snapshot.TAB_NAMES:
+        tiers, rest = ranking.rankTab(entries.get(tab, []), definitions[tab])
+        unranked.update({e["school"]["locationCode"]: e["school"] for e in rest})
+        tabs.update({tab: tiers} if tiers else {})
+    ranked = {e["school"]["locationCode"] for tiers in tabs.values() for tier in tiers for e in tier}
+    return tabs, [s for code, s in unranked.items() if code not in ranked]  # a K-8 unranked in one tab may rank in another
+
+
+def isScore(key, value):
+    """True for 1-4 ratings and scores above 1; False for shares (0-1) shown as percentages."""
+    return key.startswith(("prte_", "crte_")) or value > 1
+
+
+def shortLabel(key, label):
+    """Compact metric name for the map tooltip: a curated name for headline metrics, else the label cut at a word."""
+    if key in SHORT_LABELS:
+        return SHORT_LABELS[key]
+    return label if len(label) <= SHORT_LENGTH else f"{label[:SHORT_LENGTH].rsplit(' ', 1)[0]}…"
+
+
+def formatValue(key, value):
+    """Display a metric: ratings and scores as numbers, shares as percentages."""
+    if value is None:
+        return "N/A"
+    return f"{value:g}" if isScore(key, value) else f"{value:.0%}"
+
+
+def formatDelta(key, value, city):
+    """Signed difference from the city average, coloured: 🟢 better, 🔴 worse; '—' without a city value."""
+    if value is None or city is None:
+        return "—"
+    delta = value - city
+    text = f"{delta:+.2g}" if isScore(key, max(value, city)) else f"{delta * 100:+.0f} pts"
+    return f"{'🟢' if delta > 0 else '🔴' if delta < 0 else '⚪'} {text}"
+
+
+def schoolHeader(school, link=None):
+    """HTML title line: name, ⚠️ for partly served bands (hover lists the grades served), 🔗 to the Snapshot page."""
+    answer = f"<b>{html.escape(school['name'])}</b>"
+    if school["partial"]:
+        served = ", ".join(gradeLabel(g) for g in school["grades"].split(","))
+        answer += f" <span title='Serves: {served}'>⚠️</span>"
+    return answer if link is None else f"{answer} <a href='{link}' target='_blank' title='Open Snapshot'>🔗</a>"
+
+
+def schoolDetails(school):
+    """One-line summary: type, grade span and address."""
+    grades = ", ".join(gradeLabel(g) for g in school["grades"].split(","))
+    street = school["primaryAddressLine"].title()
+    return f"{school['type']} · Grades {grades} · {street}, {school['boroughName']} {school['zip']}"
+
+
+def compareKey(entry):
+    """Session key of a ranked entry's Compare checkbox (per tab, since tabs rank on different metrics)."""
+    return f"compare-{entry['tab']}-{entry['row']['dbn']}"
+
+
+def renderCard(entry, year):
+    """Render one ranked school: Compare checkbox, header, details, badges and a scrollable metric table."""
+    school, row = entry["school"], entry["row"]
+    with st.container(border=True):
+        link = snapshot.pageUrl(year, row["dbn"], row["report_type"])
+        badges = " · <code>imputed</code>" if entry["imputed"] else ""
+        tick, title = st.columns([1, 30], vertical_alignment="center")
+        tick.checkbox("Compare", key=compareKey(entry), label_visibility="collapsed", persist_state="page")  # kept while hidden
+        dbn = f"<span style='color:gray'>{row['dbn']}</span>"
+        title.markdown(f"{schoolHeader(school, link)} {dbn}{badges}", unsafe_allow_html=True)
+        st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
+        table = [{"Metric": m["label"],
+                  "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
+                          else formatValue(m["key"], entry["values"][m["key"]])),
+                  "Δ vs city": formatDelta(m["key"], entry["values"][m["key"]], m["city"]),
+                  } for m in entry["metrics"]]
+        st.dataframe(table, height=300, hide_index=True)
+
+
+def compareChart(rows, names, percent):
+    """
+    Vega-Lite grouped horizontal bar chart: one group per metric, one bar per school, ⚠️ after imputed bars.
+    :param rows: list of dict. one per (school, metric) with school, metric, value, shown and imputed
+    :param names: list of str. school names, in colour order
+    :param percent: bool. True for the 0-100% metrics chart, False for ratings and scores
+    :return: dict. the chart spec
+    """
+    axis = {"format": ".0%"} if percent else {}
+    color = {"field": "school", "title": None, "scale": {"domain": names, "range": COMPARE_COLORS},
+             "legend": {"orient": "top", "columns": 2, "labelLimit": 400}}
+    return {"data": {"values": rows},
+            "height": {"step": 14 * len(names) + 6},  # one band per metric holding a bar per school
+            "encoding": {"y": {"field": "metric", "type": "nominal", "sort": None, "title": None, "axis": {"labelLimit": 360}},
+                         "yOffset": {"field": "school", "sort": names},
+                         "x": {"field": "value", "type": "quantitative", "title": None, "axis": axis,
+                               "scale": {"domain": [0, 1]} if percent else {"zero": True}},
+                         "tooltip": [{"field": "school"}, {"field": "metric"}, {"field": "shown", "title": "value"},
+                                     {"field": "imputed"}],
+                         },
+            "layer": [{"mark": {"type": "bar", "cornerRadiusEnd": 4, "height": {"band": 0.85}},
+                       "encoding": {"color": color}},
+                      {"transform": [{"filter": "datum.imputed"}],
+                       "mark": {"type": "text", "text": "⚠️", "align": "left", "dx": 3, "fontSize": 11}},
+                      ],
+            }
+
+
+@st.dialog("Compare schools", width="large")
+def compareDialog(entries):
+    """Modal comparing the checked schools of one tab across every metric any of them has (imputed values flagged)."""
+    names = [f"{e['school']['name']} ({e['row']['dbn']})" for e in entries]
+    rows = [{"school": n, "metric": m["label"][:90], "key": m["key"], "imputed": m["key"] in e["imputed"],
+             "value": e["filled"].get(m["key"], e["values"][m["key"]])}
+            for n, e in zip(names, entries) for m in e["metrics"]]
+    rows = [{**r, "shown": formatValue(r["key"], r["value"])} for r in rows if r["value"] is not None]
+    scored = {r["key"] for r in rows if isScore(r["key"], r["value"])}  # a metric with any score-like value is a score
+    st.caption("⚠️ marks a value imputed with the tab's median (the school's own value was suppressed or missing).")
+    for title, percent in (("Percentages", True), ("Ratings (1–4) and scores", False)):
+        part = [r for r in rows if (r["key"] in scored) != percent]
+        if part:
+            st.subheader(title)
+            st.vega_lite_chart(spec=compareChart(part, names, percent), width="stretch")
+
+
+def findSchoolBox(tab, schools):
+    """Type-ahead picker over the schools in a tab; returns the chosen location code, or None to show everyone."""
+    names = {s["locationCode"]: s["name"] for s in schools}
+    return st.selectbox("Find a school in this tab",
+                        sorted(names, key=names.get),
+                        index = None,
+                        format_func = names.get,
+                        placeholder = "Find a school in this tab…",
+                        key = f"find-{tab}",
+                        label_visibility = "collapsed",
+                        )
+
+
+def tooltipFields(school, entries, headline):
+    """
+    Plain-text hover fields for a school's map point. Streamlit HTML-escapes values substituted into the tooltip
+    template, so all markup lives in TOOLTIP_HTML and these fields carry text only, lines separated by newlines.
+    :param school: dict. directory record (with partial bands)
+    :param entries: list of dict. the school's ranked entries, one per tab
+    :param headline: set of str. metric keys to list under each tab
+    :return: dict with name (title line) and body (newline-separated details, tiers and headline metrics)
+    """
+    lines = [schoolDetails(school)]
+    if school["partial"]:
+        lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
+    for e in entries:
+        lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
+        lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
+                  for m in e["metrics"] if m["key"] in headline]
+    lines += [] if entries else ["Unranked (no Snapshot data)"]
+    return {"name": f"{school['name']}{' ⚠️' if school['partial'] else ''}", "body": "\n".join(lines)}
+
+
+def polygonLayer(features, color, filled):
+    """GeoJSON layer for a set of polygons, filled translucent (own district/zone) or outline only (neighbours)."""
+    return pdk.Layer("GeoJsonLayer",
+                     {"type": "FeatureCollection", "features": features},
+                     stroked = True,
+                     filled = filled,
+                     get_fill_color = color + [60],
+                     get_line_color = color + [220],
+                     line_width_min_pixels = 3 if filled else 1,
+                     pickable = False,
+                     )
+
+
+st.set_page_config(page_title="NYC School Selection", layout="wide")
+with st.sidebar:
+    st.header("Filters")
+    st.subheader("School type")
+    types = {code for label, code in SCHOOL_TYPES.items() if st.checkbox(label, value=label in DEFAULT_TYPES)}
+    st.subheader("Grades")
+    bands = [b for b in GRADE_BANDS if st.checkbox(b, value=b == "Grades 1–5")]
+    includeNeighbors = st.toggle("Include neighbouring districts", value=False)
+    tolerance = st.slider("Neighbour tolerance (metres)", 0, 100, 10, help="How far apart two boundaries may be and still touch")
+    if st.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
+        db.clear()
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
+                                            placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
+                                            key = "addressSearch",
+                                            )
+levels = {BAND_LEVEL.get(b, "elementary") for b in bands} - {None}
+area = findArea(location["lat"], location["lon"], tolerance, levels, includeNeighbors) if location is not None else None
+if location is not None and area is None:
+    st.error(f"{location['label']} is not inside a NYC school district.")
+if area is None:
+    st.pydeck_chart(pdk.Deck(layers=[], initial_view_state=NYC_VIEW), height=600)
+    st.stop()
+
+year = snapshot.latestYear()
+with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
+    schools = candidates(area, types, bands)
+    tabs, unranked = rankSchools(schools, year)
+for tab, tiers in tabs.items():
+    for n, tier in enumerate(tiers, 1):
+        for e in tier:
+            e["tier"] = n
+entriesBySchool = {}
+for tiers in tabs.values():
+    for e in (e for tier in tiers for e in tier):
+        entriesBySchool.setdefault(e["school"]["locationCode"], []).append(e)
+
+definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
+with st.sidebar:
+    headline = st.multiselect("Headline metrics (map hover)",
+                              list(definitions),
+                              default = [k for k in HEADLINE if k in definitions],
+                              format_func = lambda k: shortLabel(k, definitions[k]),
+                              )
+    shownLevels = {level for level in LEVEL_COLORS if level in area["zones"] and st.checkbox(f"Show {level} zones", value=True)}
+
+layers = loadLayers()
+mapLayers = [polygonLayer(byDistrict(layers["district"]["features"], area["neighbors"]), DISTRICT_COLOR, False),
+             polygonLayer(byDistrict(layers["district"]["features"], {area["district"]}), DISTRICT_COLOR, True)]
+for level in shownLevels:
+    zone, features = area["zones"][level], layers[level]["features"]
+    mapLayers += [polygonLayer([features[i] for i in zone["neighbors"]], LEVEL_COLORS[level], False),
+                  polygonLayer([features[zone["mine"]]], LEVEL_COLORS[level], True)]
+points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
+           "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
+                     if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),
+           **tooltipFields(s, entriesBySchool.get(s["locationCode"], []), set(headline)),
+           } for s in schools]
+mapLayers += [pdk.Layer("ScatterplotLayer",
+                        points,
+                        id = "schools",
+                        get_position = ["lon", "lat"],
+                        get_fill_color = "color",
+                        get_radius = 60,
+                        radius_min_pixels = 5,
+                        stroked = True,
+                        get_line_color = [255, 255, 255],
+                        line_width_min_pixels = 1,
+                        pickable = True,
+                        ),
+              pdk.Layer("ScatterplotLayer",  # the address itself, in black
+                        [location],
+                        get_position = ["lon", "lat"],
+                        get_fill_color = [0, 0, 0],
+                        radius_min_pixels = 6,
+                        ),
+              ]
+deck = pdk.Deck(layers=mapLayers,
+                initial_view_state = pdk.ViewState(latitude=location["lat"], longitude=location["lon"], zoom=12),
+                tooltip = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}},
+                )
+event = st.pydeck_chart(deck, height=600, on_select="rerun", selection_mode="single-object", key=f"map-{location['label']}")
+clicked = event.selection.objects.get("schools", [])
+selected = clicked[0]["code"] if clicked else None
+neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
+st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools · Snapshot {year}")
+
+tabCodes = list(tabs) + (["Unranked"] if unranked else [])
+if not tabCodes:
+    st.info("No schools match these filters.")
+    st.stop()
+labels = [f"{snapshot.TAB_NAMES[t]} ({sum(map(len, tabs[t]))})" if t in tabs else f"Unranked ({len(unranked)})" for t in tabCodes]
+selectedTab = next((labels[tabCodes.index(e["tab"])] for e in entriesBySchool.get(selected, [])), labels[0])
+for label, tab, container in zip(labels, tabCodes, st.tabs(labels, default=selectedTab, key=f"tabs-{selected}")):
+    with container:
+        if tab == "Unranked":
+            found = findSchoolBox(tab, unranked)
+            for s in (s for s in unranked if found is None or s["locationCode"] == found):
+                with st.container(border=True):
+                    st.markdown(schoolHeader(s), unsafe_allow_html=True)
+                    st.caption(schoolDetails(s))
+            continue
+        entries = [e for tier in tabs[tab] for e in tier]
+        search, button = st.columns([5, 1], vertical_alignment="center")
+        with search:
+            found = findSchoolBox(tab, [e["school"] for e in entries])
+        chosen = [e for e in entries if st.session_state.get(compareKey(e))]  # checkbox values from the previous run
+        tooMany = len(chosen) > len(COMPARE_COLORS)
+        if chosen and button.button(f"Compare ({len(chosen)})",
+                                    key = f"compareButton-{tab}",
+                                    disabled = tooMany,
+                                    help = f"Compare at most {len(COMPARE_COLORS)} schools" if tooMany else None,
+                                    ):
+            compareDialog(chosen)
+        for n, tier in enumerate(tabs[tab], 1):
+            shown = [e for e in tier if found is None or e["school"]["locationCode"] == found]
+            if not shown:
+                continue
+            isOpen = n == 1 or found is not None or any(e["school"]["locationCode"] == selected for e in tier)
+            with st.expander(f"Tier {n}: {len(tier)} schools", expanded=isOpen, key=f"{tab}-{n}-{selected}-{found}"):
+                with st.container(height=TIER_HEIGHT if len(shown) > 1 else "content"):
+                    for e in shown:
+                        renderCard(e, year)

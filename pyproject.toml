@@ -1,0 +1,33 @@
+[project]
+name = "school-selection"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "Ashwin Panchapakesan",email = "topgunzurhero@gmail.com"}
+]
+requires-python = ">=3.12,<4.0"
+dependencies = [
+    "streamlit (>=1.67.0,<2.0.0)",
+    "shapely (>=2.2.0,<3.0.0)",
+    "requests (>=2.34.2,<3.0.0)",
+    "streamlit-searchbox (>=0.1.24,<0.2.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.2.0,<10.0.0)"
+]
+
+[tool.poetry]
+package-mode = false  # an app, not a distributable package
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["live: hits the real NYC web services (run with: .venv/bin/pytest -m live)"]
+addopts = "-m 'not live'"
