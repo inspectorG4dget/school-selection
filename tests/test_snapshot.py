@@ -41,3 +41,4 @@ def testMetricDefinitions(monkeypatch):
                                                          ]
     assert metrics[0]["label"] == "English — of students met standards"
     assert metrics[1]["label"] == "English — What percentage of families say  things?"
+    assert metrics[0]["heading"] == "English"

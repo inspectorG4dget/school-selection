@@ -42,18 +42,48 @@ def impute(rows, keys, maxMissing=MAX_MISSING):
     return kept, filled, [{k for k in kept if r[k] is None} for r in rows]
 
 
+def isScore(key, value):
+    """True for 1-4 ratings and scores above 1; False for shares (0-1) shown as percentages."""
+    return key.startswith(("prte_", "crte_")) or value > 1
+
+
+def rankVectors(filled, metricDefs, bucket=0, byHeading=False):
+    """
+    Build the vectors to Pareto-sort: scores are min-max scaled to 0-1 (shares already are), optionally averaged per
+    Snapshot heading, then optionally coarsened into buckets anchored at 100% so near-equal values tie.
+    :param filled: list of dict. metric key -> float (no gaps), one dict per school, all with the same keys
+    :param metricDefs: list of dict. the tab's metric definitions (key, heading)
+    :param bucket: float. bucket width on the 0-1 scale, e.g. 0.05 for 100-95%, 95-90%, ...; 0 keeps exact values
+    :param byHeading: bool. True averages each school's metrics within a heading (metrics without one stay alone)
+    :return: list of list of float. one vector per school, higher is better
+    """
+    groups = {}  # heading (or a lone metric's key) -> its metric keys
+    for m in (m for m in metricDefs if m["key"] in filled[0]):
+        groups.setdefault(m["heading"] if byHeading and m["heading"] is not None else m["key"], []).append(m["key"])
+    spans = {k: (min(f[k] for f in filled), max(f[k] for f in filled)) for k in filled[0]}
+    spans = {k: (lo, hi) if isScore(k, hi) else (0, 1) for k, (lo, hi) in spans.items()}
+    answer = []
+    for f in filled:
+        scaled = {k: (f[k] - lo) / (hi - lo) if hi > lo else 0 for k, (lo, hi) in spans.items()}
+        vector = [statistics.mean(scaled[k] for k in keys) for keys in groups.values()]
+        answer.append([-int(round((1 - x) / bucket, 9)) if bucket else x for x in vector])  # round: 0.95 lands in 95-90%
+    return answer
+
+
 def aboveCityShare(values, metricDefs):
     """Share of metrics with a published city average on which the school beats it; None if there is no such metric."""
     pairs = [(values[m["key"]], m["city"]) for m in metricDefs if values[m["key"]] is not None and m["city"] is not None]
     return sum(v > c for v, c in pairs) / len(pairs) if pairs else None  # would divide by zero -> "Unranked"
 
 
-def rankTab(entries, metricDefs, maxMissing=MAX_MISSING):
+def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=False):
     """
     Rank one tab's schools into tiers. Each entry gains values, city, badge and (if ranked) filled/imputed keys.
     :param entries: list of dict. each has "data" (Snapshot varname -> value string)
-    :param metricDefs: list of dict. the tab's metric definitions (key, label, cityKey)
+    :param metricDefs: list of dict. the tab's metric definitions (key, label, cityKey, heading)
     :param maxMissing: float. see impute
+    :param bucket: float. see rankVectors
+    :param byHeading: bool. see rankVectors
     :return: tuple (tiers: list of list of entry sorted by badge, unranked: list of entry)
     """
     for e in entries:
@@ -67,6 +97,6 @@ def rankTab(entries, metricDefs, maxMissing=MAX_MISSING):
     _kept, filled, imputed = impute([e["values"] for e in ranked], [m["key"] for m in metricDefs], maxMissing)
     for e, f, i in zip(ranked, filled, imputed):
         e["filled"], e["imputed"] = f, i
-    fronts = nonDominatedSort([list(f.values()) for f in filled])
+    fronts = nonDominatedSort(rankVectors(filled, metricDefs, bucket, byHeading))
     tiers = [sorted((ranked[i] for i in front), key=lambda e: -e["badge"]) for front in fronts]
     return tiers, [e for e in entries if e["badge"] is None]

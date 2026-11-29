@@ -41,3 +41,35 @@ def testRankTab():
     assert [[e["data"]["v1"] for e in tier] for tier in tiers] == [["90%", "40%"], ["30%"]]
     assert unranked == [entries[3]]
     assert tiers[0][0]["badge"] == 1 and tiers[0][1]["badge"] == 0
+
+
+def testIsScore():
+    """Ratings and values above 1 are scores; 0-1 values are shares."""
+    assert ranking.isScore("prte_lre_all", 0.5) and ranking.isScore("val_x", 3)
+    assert not ranking.isScore("val_x", 0.9)
+
+
+def testRankVectorsScalesScoresOnly():
+    """Shares are kept as they are; a 1-4 score is min-max scaled to 0-1 over the schools."""
+    defs = [{"key": "s", "heading": "A"}, {"key": "r", "heading": "A"}]
+    assert ranking.rankVectors([{"s": 0.5, "r": 2}, {"s": 0.9, "r": 4}], defs) == [[0.5, 0], [0.9, 1]]
+
+
+def testRankVectorsBuckets():
+    """5-point buckets anchored at 100%: 100 and 96 tie, 95 and 91 tie one bucket lower, 90 is two lower."""
+    rows = [{"s": x} for x in (1, 0.96, 0.95, 0.91, 0.90)]
+    assert ranking.rankVectors(rows, [{"key": "s", "heading": None}], bucket=0.05) == [[0], [0], [-1], [-1], [-2]]
+
+
+def testRankVectorsByHeading():
+    """Metrics sharing a heading are averaged; a metric without a heading stays its own dimension."""
+    defs = [{"key": "a", "heading": "H"}, {"key": "b", "heading": "H"}, {"key": "c", "heading": None}]
+    assert ranking.rankVectors([{"a": 0.2, "b": 0.6, "c": 0.3}], defs, byHeading=True) == [[0.4, 0.3]]
+
+
+def testRankTabBucketsMergeTiers():
+    """Without buckets 90% beats 88%; with 5-point buckets they tie and share the first tier."""
+    defs = [{"key": "v1", "label": "One", "cityKey": "c1", "heading": None}]
+    entries = [{"data": {"v1": "90%", "c1": "50%"}}, {"data": {"v1": "88%", "c1": "50%"}}]
+    assert [len(t) for t in ranking.rankTab(entries, defs)[0]] == [1, 1]
+    assert [len(t) for t in ranking.rankTab(entries, defs, bucket=0.05)[0]] == [2]

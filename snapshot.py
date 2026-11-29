@@ -75,7 +75,7 @@ def metricDefinitions(year):
     (e.g. attendance); subgroup splits, demographics and lists are skipped. Every Snapshot metric is higher-is-better
     ("chronic_absent" is in fact the share of students with >90% attendance).
     :param year: int. Snapshot year
-    :return: dict of layout code (ES, MS, K-8, HS, HST, EC, D75) -> list of dicts with key, label and cityKey (or None)
+    :return: dict of layout code (ES, MS, K-8, HS, HST, EC, D75) -> list of dicts with key, label, cityKey and heading (or None)
     """
     rows = csv.DictReader(io.StringIO(db.cachedGet(f"layout:{year}", layoutUrl(year), text=True)), delimiter="\t")
     answer, components, heading, description = {}, {}, {}, {}
@@ -102,7 +102,8 @@ def metricDefinitions(year):
             continue
         label = [heading.get(layout), description.get(layout) if kind not in ("MetricBignum", "MetricSmallnumD75") else None,
                  clean(text)]
-        metric = {"key": column, "label": " — ".join(dict.fromkeys(p for p in label if p)), "cityKey": None}
+        metric = {"key": column, "label": " — ".join(dict.fromkeys(p for p in label if p)), "cityKey": None,
+                  "heading": heading.get(layout)}  # e.g. "Safety"; None before the layout's first heading
         component.setdefault("metrics", []).append(metric)
         answer.setdefault(layout, []).append(metric)
     for component in components.values():  # attach each component's city value to its (single) school metric
