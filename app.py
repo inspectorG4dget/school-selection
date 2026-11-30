@@ -460,6 +460,7 @@ def searchPage():
                                       key = "tolerance",
                                       persist_state = "session",
                                       )
+        headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         st.subheader("Ranking")
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
@@ -500,7 +501,7 @@ def searchPage():
             entriesBySchool.setdefault(e["school"]["locationCode"], []).append(e)
 
     definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
-    with st.sidebar:
+    with headlineSlot:
         headline = st.multiselect("Headline metrics (map hover)",
                                   list(definitions),
                                   default = [k for k in HEADLINE if k in definitions],
