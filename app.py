@@ -365,16 +365,31 @@ def tooltipFields(school, entries, headline):
     return {"name": f"{school['name']}{' ⚠️' if school['partial'] else ''}", "body": "\n".join(lines)}
 
 
+def withTooltip(feature, district, level=None):
+    """
+    Copy of a polygon feature carrying the map tooltip's name/body fields (the cached feature is left untouched).
+    :param feature: dict. GeoJSON feature of a district or a zone
+    :param district: int or None. number of the district the polygon is (or lies in)
+    :param level: str or None. zone level (elementary/middle/high); None for a district polygon
+    :return: dict. the feature with name and body added to its properties
+    """
+    if level is None:
+        return {**feature, "properties": {**feature["properties"], "name": f"District {district}", "body": ""}}
+    dbn = feature["properties"]["DBN"].strip()  # the zoned school's DBN identifies the zone; blank for choice areas
+    name = f"{level.title()} zone {dbn if dbn else '(no zoned school)'}"
+    return {**feature, "properties": {**feature["properties"], "name": name, "body": f"District {district}"}}
+
+
 def polygonLayer(features, color, filled):
     """GeoJSON layer for a set of polygons, filled translucent (own district/zone) or outline only (neighbours)."""
     return pdk.Layer("GeoJsonLayer",
                      {"type": "FeatureCollection", "features": features},
                      stroked = True,
-                     filled = filled,
-                     get_fill_color = color + [60],
+                     filled = True,  # always filled, transparent for outlines, so hovering anywhere inside shows the tooltip
+                     get_fill_color = color + [60 if filled else 0],
                      get_line_color = color + [220],
                      line_width_min_pixels = 3 if filled else 1,
-                     pickable = False,
+                     pickable = True,
                      )
 
 
@@ -464,12 +479,15 @@ def searchPage():
     refreshButton()
 
     layers = loadLayers()
-    mapLayers = [polygonLayer(byDistrict(layers["district"]["features"], area["neighbors"]), DISTRICT_COLOR, False),
-                 polygonLayer(byDistrict(layers["district"]["features"], {area["district"]}), DISTRICT_COLOR, True)]
+    districts = [withTooltip(f, n) for f, n in zip(layers["district"]["features"], layers["district"]["numbers"])]
+    mapLayers = [polygonLayer(byDistrict(districts, area["neighbors"]), DISTRICT_COLOR, False),
+                 polygonLayer(byDistrict(districts, {area["district"]}), DISTRICT_COLOR, True)]
     for level in shownLevels:
-        zone, features = area["zones"][level], layers[level]["features"]
-        mapLayers += [polygonLayer([features[i] for i in zone["neighbors"]], LEVEL_COLORS[level], False),
-                      polygonLayer([features[zone["mine"]]], LEVEL_COLORS[level], True)]
+        zone, layer = area["zones"][level], layers[level]
+        mapLayers += [polygonLayer([withTooltip(layer["features"][i], layer["districts"][i], level) for i in zone["neighbors"]],
+                                   LEVEL_COLORS[level], False),
+                      polygonLayer([withTooltip(layer["features"][zone["mine"]], layer["districts"][zone["mine"]], level)],
+                                   LEVEL_COLORS[level], True)]
     points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
                "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
                          if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),
