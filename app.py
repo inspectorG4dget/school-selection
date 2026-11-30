@@ -461,7 +461,6 @@ def searchPage():
                                       persist_state = "session",
                                       )
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
-        st.subheader("Ranking")
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
                                help = "Round values into buckets (5 → 100-95%, 95-90%, …) so near-equal schools tie; 0 = off",
