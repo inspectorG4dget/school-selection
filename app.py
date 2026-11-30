@@ -23,7 +23,6 @@ GRADE_BANDS = {"EL (EarlyLearn, infant–toddler)": ["EL"], "3K": ["3K"], "Pre-K
                "Grades 9–12": ["09", "10", "11", "12"], "SE (special-education seats)": ["SE"]}
 BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-education seats)": None}  # others: elementary
 LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
-DISTRICT_COLOR = [30, 90, 200]
 TIER_COLORS = [[26, 152, 80], [102, 189, 99], [166, 217, 106], [254, 224, 139], [253, 174, 97], [244, 109, 67], [215, 48, 39]]
 UNRANKED_COLOR = [150, 150, 150]
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
@@ -39,6 +38,8 @@ TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # 
 TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
 COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
                   "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
+DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
+COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neighbour-tolerance slider's maximum)
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
 
 
@@ -50,9 +51,26 @@ def loadLayers():
         layer["shapes"] = geometry.toShapes(layer["features"])
     districts = answer["district"]
     districts["numbers"] = [int(f["properties"]["SCHOOLDIST"]) for f in districts["features"]]
+    districts["colors"] = districtColors(districts["shapes"], districts["numbers"])
     for level in LEVEL_COLORS:
         answer[level]["districts"] = geometry.districtOf(answer[level]["shapes"], districts["shapes"], districts["numbers"])
     return answer
+
+
+def districtColors(shapes, numbers):
+    """
+    Colour the districts so that no two bordering ones share a colour: greedy colouring in district order, which needs
+    only a handful of colours on a map like NYC's.
+    :param shapes: list of shapely geometries. district polygons (a district may have several)
+    :param numbers: list of int. the district number of each polygon
+    :return: dict of int -> list of int. district number -> RGB colour
+    """
+    answer = {}
+    for n in sorted(set(numbers)):
+        shape = shapely.union_all([s for s, m in zip(shapes, numbers) if m == n])
+        taken = {answer.get(numbers[i]) for i in geometry.neighbors(shapes, shape, COLOR_TOLERANCE)}  # None: not coloured yet
+        answer[n] = next(c for c in range(len(DISTRICT_COLORS)) if c not in taken)
+    return {n: DISTRICT_COLORS[c] for n, c in answer.items()}
 
 
 @st.cache_data(show_spinner="Loading the school directory…")
@@ -110,8 +128,9 @@ def findArea(lat, lon, tolerance, levels, includeNeighbors=False):
             continue  # no zone of this level at the address (e.g. districts with middle-school choice)
         touching = geometry.neighbors(zones["shapes"], zones["shapes"][myZone], tolerance)
         answer["zones"][level] = {"mine": myZone,
-                                  "neighbors": {i for i, f in enumerate(zones["features"]) if i != myZone and hasSchool(f)
-                                                and (i in touching or zones["districts"][i] in neighbors)},
+                                  "neighbors": {i for i in range(len(zones["features"]))  # incl. school-less areas, labelled
+                                                if i != myZone  # touching zones, plus every zone of the shown districts
+                                                and (i in touching or zones["districts"][i] in neighbors | {mine})},
                                   }
     return answer
 
@@ -365,30 +384,45 @@ def tooltipFields(school, entries, headline):
     return {"name": f"{school['name']}{' ⚠️' if school['partial'] else ''}", "body": "\n".join(lines)}
 
 
-def withTooltip(feature, district, level=None):
+def mapFeature(feature, district, level=None):
     """
-    Copy of a polygon feature carrying the map tooltip's name/body fields (the cached feature is left untouched).
+    Copy of a polygon feature carrying the map tooltip's name/body fields and its district's border colour
+    (the cached feature is left untouched).
     :param feature: dict. GeoJSON feature of a district or a zone
     :param district: int or None. number of the district the polygon is (or lies in)
     :param level: str or None. zone level (elementary/middle/high); None for a district polygon
-    :return: dict. the feature with name and body added to its properties
+    :return: dict. the feature with name, body and lineColor added to its properties
     """
+    color = loadLayers()["district"]["colors"].get(district, UNRANKED_COLOR)  # grey for a zone outside every district
+    properties = {**feature["properties"], "lineColor": color + [220]}
     if level is None:
-        return {**feature, "properties": {**feature["properties"], "name": f"District {district}", "body": ""}}
-    dbn = feature["properties"]["DBN"].strip()  # the zoned school's DBN identifies the zone; blank for choice areas
-    name = f"{level.title()} zone {dbn if dbn else '(no zoned school)'}"
-    return {**feature, "properties": {**feature["properties"], "name": name, "body": f"District {district}"}}
+        return {**feature, "properties": {**properties, "name": f"District {district}", "body": ""}}
+    if not hasSchool(feature):  # parks and choice areas: say so, with the city's remark (e.g. "Prospect Park")
+        remark = feature["properties"].get("REMARKS", feature["properties"].get("Remarks", "")).strip()
+        body = f"{remark}\nDistrict {district}" if remark else f"District {district}"
+        return {**feature, "properties": {**properties, "name": f"{level.title()} area with no zoned school", "body": body}}
+    name = f"{level.title()} zone {feature['properties']['DBN'].strip()}"  # the zoned school's DBN identifies the zone
+    return {**feature, "properties": {**properties, "name": name, "body": f"District {district}"}}
 
 
-def polygonLayer(features, color, filled):
-    """GeoJSON layer for a set of polygons, filled translucent (own district/zone) or outline only (neighbours)."""
+def polygonLayer(features, fillColor=None, dashed=False):
+    """
+    GeoJSON layer for a set of polygons, each outlined in its own lineColor (see mapFeature).
+    :param features: list of dict. GeoJSON features from mapFeature
+    :param fillColor: list of int or None. RGB to fill translucent with (own district/zone); None draws the outline only
+    :param dashed: bool. dash the outline (zones), so zones read apart from the solid district borders of the same colour
+    :return: pdk.Layer
+    """
     return pdk.Layer("GeoJsonLayer",
                      {"type": "FeatureCollection", "features": features},
                      stroked = True,
                      filled = True,  # always filled, transparent for outlines, so hovering anywhere inside shows the tooltip
-                     get_fill_color = color + [60 if filled else 0],
-                     get_line_color = color + [220],
-                     line_width_min_pixels = 3 if filled else 1,
+                     get_fill_color = fillColor + [60] if fillColor is not None else [0, 0, 0, 0],
+                     get_line_color = "properties.lineColor",
+                     line_width_min_pixels = 1 if fillColor is None else 3,
+                     extensions = [{"@@type": "PathStyleExtension", "dash": True}] if dashed else [],
+                     get_dash_array = [6, 4],  # pixels on, pixels off
+                     dash_justified = True,
                      pickable = True,
                      )
 
@@ -479,15 +513,18 @@ def searchPage():
     refreshButton()
 
     layers = loadLayers()
-    districts = [withTooltip(f, n) for f, n in zip(layers["district"]["features"], layers["district"]["numbers"])]
-    mapLayers = [polygonLayer(byDistrict(districts, area["neighbors"]), DISTRICT_COLOR, False),
-                 polygonLayer(byDistrict(districts, {area["district"]}), DISTRICT_COLOR, True)]
+    districts = [mapFeature(f, n) for f, n in zip(layers["district"]["features"], layers["district"]["numbers"])]
+    mapLayers = [polygonLayer(byDistrict(districts, area["neighbors"])),
+                 polygonLayer(byDistrict(districts, {area["district"]}), layers["district"]["colors"][area["district"]])]
     for level in shownLevels:
         zone, layer = area["zones"][level], layers[level]
-        mapLayers += [polygonLayer([withTooltip(layer["features"][i], layer["districts"][i], level) for i in zone["neighbors"]],
-                                   LEVEL_COLORS[level], False),
-                      polygonLayer([withTooltip(layer["features"][zone["mine"]], layer["districts"][zone["mine"]], level)],
-                                   LEVEL_COLORS[level], True)]
+        mapLayers += [polygonLayer([mapFeature(layer["features"][i], layer["districts"][i], level) for i in zone["neighbors"]],
+                                   dashed = True,
+                                   ),
+                      polygonLayer([mapFeature(layer["features"][zone["mine"]], layer["districts"][zone["mine"]], level)],
+                                   LEVEL_COLORS[level],
+                                   dashed = True,
+                                   )]
     points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
                "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
                          if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),
