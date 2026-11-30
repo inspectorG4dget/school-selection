@@ -601,5 +601,5 @@ def searchPage():
 
 st.set_page_config(page_title="NYC School Selection", layout="wide")
 st.navigation([st.Page(searchPage, title="Search", icon="🔎", default=True),
-               st.Page(comparePage, title="Compare", icon="📊"),
+               st.Page(comparePage, title="Compare Schools", icon="📊"),
                ]).run()
