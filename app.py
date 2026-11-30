@@ -449,6 +449,7 @@ def searchPage():
                                   list(definitions),
                                   default = [k for k in HEADLINE if k in definitions],
                                   format_func = lambda k: shortLabel(k, definitions[k]),
+                                  help = "Show these school metrics in an on-hover pop-up on the map",
                                   )
         shownLevels = {level for level in LEVEL_COLORS
                        if level in area["zones"] and st.checkbox(f"Show {level} zones", value=True)}
