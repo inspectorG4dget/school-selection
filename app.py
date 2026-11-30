@@ -398,6 +398,7 @@ def searchPage():
         with st.expander("Grades", expanded=True):
             bands = [b for b in GRADE_BANDS if st.checkbox(b, value=b == "Grades 1–5", key=f"band-{b}", persist_state="session")]
 
+        zoneSlot = st.container()  # placeholder: the zone checkboxes need the area, which is only known after the search
         with st.container(border=True):
             includeNeighbors = st.toggle("Include neighbouring districts", value=False,
                                          key = "includeNeighbors",
@@ -457,6 +458,7 @@ def searchPage():
                                   format_func = lambda k: shortLabel(k, definitions[k]),
                                   help = "Show these school metrics in an on-hover pop-up on the map",
                                   )
+    with zoneSlot:
         shownLevels = {level for level in LEVEL_COLORS
                        if level in area["zones"] and st.checkbox(f"Show {level} zones", value=True)}
     refreshButton()
