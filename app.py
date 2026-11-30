@@ -460,7 +460,7 @@ def searchPage():
                                   )
     with zoneSlot:
         shownLevels = {level for level in LEVEL_COLORS
-                       if level in area["zones"] and st.checkbox(f"Show {level} zones", value=True)}
+                       if level in area["zones"] and st.toggle(f"Show {level} zones", value=True)}
     refreshButton()
 
     layers = loadLayers()
