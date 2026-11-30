@@ -394,6 +394,7 @@ def searchPage():
                                          key = "includeNeighbors",
                                          persist_state = "session",
                                          )
+            tolerance = 0
             if includeNeighbors:
                 tolerance = st.slider("Neighbour tolerance (metres)", 0, 100, 10,
                                       help = "How far apart two boundaries may be and still touch",
