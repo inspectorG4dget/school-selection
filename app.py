@@ -378,6 +378,15 @@ def polygonLayer(features, color, filled):
                      )
 
 
+def refreshButton():
+    """Sidebar button that clears the local cache so everything is re-downloaded on demand; drawn last in the sidebar."""
+    if not st.sidebar.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
+        return
+    db.clear()
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+
 def searchPage():
     """Search page: filters, address search, map and tiered school cards."""
     with st.sidebar:  # every filter keeps its value for the session, so a trip to the Compare page doesn't reset it
@@ -413,10 +422,6 @@ def searchPage():
                                   key = "byHeading",
                                   persist_state = "session",
                                   )
-        if st.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
-            db.clear()
-            st.cache_data.clear()
-            st.cache_resource.clear()
 
     location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
                                                 placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
@@ -427,6 +432,7 @@ def searchPage():
     if location is not None and area is None:
         st.error(f"{location['label']} is not inside a NYC school district.")
     if area is None:
+        refreshButton()  # the sidebar ends here when there is no area to show
         st.pydeck_chart(pdk.Deck(layers=[], initial_view_state=NYC_VIEW), height=600)
         st.stop()
 
@@ -453,6 +459,7 @@ def searchPage():
                                   )
         shownLevels = {level for level in LEVEL_COLORS
                        if level in area["zones"] and st.checkbox(f"Show {level} zones", value=True)}
+    refreshButton()
 
     layers = loadLayers()
     mapLayers = [polygonLayer(byDistrict(layers["district"]["features"], area["neighbors"]), DISTRICT_COLOR, False),
