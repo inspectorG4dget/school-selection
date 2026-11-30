@@ -1,4 +1,4 @@
-name: Tests
+name: CI
 
 on:
   pull_request:  # PR opened, reopened, or a new commit pushed to it
@@ -7,11 +7,11 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: read  # every job is read-only unless it raises this itself (only `release` does)
 
-concurrency:  # a newer commit on the same PR/branch cancels the superseded run
+concurrency:  # a newer commit on a PR cancels the superseded run; runs on main queue instead, so releases never overlap
   group: tests-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -44,3 +44,120 @@ jobs:
             tail -n 40 pytest.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  docker:  # builds the exact image a release would publish; on main these tarballs ARE the release
+    name: Docker image (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]  # arm64 is built under QEMU but not run
+    outputs:
+      version: ${{ steps.version.outputs.version }}  # identical in both legs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Pick version  # PRs build "dev"; main builds v(N+1) after the highest existing vN tag, or v0 if none
+        id: version
+        run: |
+          version=dev
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            last=$(git ls-remote --tags --refs origin 'v*' | sed -n 's|.*refs/tags/v\([0-9][0-9]*\)$|\1|p' | sort -n | tail -n 1)
+            version="v$(( ${last:--1} + 1 ))"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TARBALL=school-selection-$version-${{ matrix.arch }}.tar.gz" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+        if: matrix.arch != 'amd64'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: VERSION=${{ env.VERSION }}
+          tags: school-selection:${{ env.VERSION }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar  # a `docker load`-able tarball
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Compress image
+        run: gzip -c "$RUNNER_TEMP/image.tar" > "$TARBALL"
+      - name: Check health, volume persistence and version
+        if: matrix.arch == 'amd64'
+        run: |
+          image="school-selection:$VERSION"
+          docker load -i "$TARBALL"
+          docker run -d --name app -p 8501:8501 -v school-data:/app/DataFiles "$image"
+          for _ in $(seq 60); do  # up to ~2 minutes for the HEALTHCHECK to report healthy
+            status=$(docker inspect -f '{{.State.Health.Status}}' app)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker logs app
+          [ "$status" = healthy ] || { echo "::error::container never became healthy (last status: $status)"; exit 1; }
+          docker exec app python -c "import db; db.put('ciProbe', '$VERSION')"  # the non-root user can write the volume
+          docker rm -f app
+          docker run --rm -v school-data:/app/DataFiles "$image" python -c "import db; assert db.get('ciProbe') == '$VERSION'"
+          docker run --rm "$image" python -c "import os; assert os.environ['APP_VERSION'] == '$VERSION'"
+          echo "### Docker image $image: healthy, cache persisted across containers" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload image for release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ env.TARBALL }}
+          compression-level: 0  # already gzipped
+          retention-days: 1
+
+  release:  # main only, and only when every test suite and both image builds passed on this commit
+    name: Release
+    if: github.event_name == 'push'
+    needs: [test, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:  # GITHUB_TOKEN is raised for this job only; no PAT needed
+      contents: write  # create the vN tag and GitHub Release, upload the tarballs
+      packages: write  # push to ghcr.io
+    env:
+      VERSION: ${{ needs.docker.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Push multi-arch image to GHCR  # the tested tarballs themselves, tagged vN-<arch>, then joined under vN and latest
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "school-selection-$VERSION-$arch.tar.gz"
+            docker tag "school-selection:$VERSION" "$image:$VERSION-$arch"
+            docker push "$image:$VERSION-$arch"
+          done
+          docker buildx imagetools create -t "$image:$VERSION" -t "$image:latest" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Create GitHub Release
+        run: |
+          cat > notes.md <<EOF
+          ## Run this version
+
+          From GitHub Container Registry:
+          \`\`\`bash
+          docker run -p 8501:8501 -v school-data:/app/DataFiles $IMAGE:$VERSION
+          \`\`\`
+
+          Or from an attached tarball (pick your CPU architecture):
+          \`\`\`bash
+          docker load -i school-selection-$VERSION-amd64.tar.gz
+          docker run -p 8501:8501 -v school-data:/app/DataFiles school-selection:$VERSION
+          \`\`\`
+
+          Then open http://localhost:8501. The \`school-data\` volume keeps the download cache between runs.
+
+          EOF
+          gh release create "$VERSION" school-selection-"$VERSION"-*.tar.gz \
+            --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md --generate-notes
+          echo "### Released $VERSION ($IMAGE:$VERSION)" >> "$GITHUB_STEP_SUMMARY"
