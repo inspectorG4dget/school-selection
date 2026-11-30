@@ -34,7 +34,7 @@ SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all
                 "subcat_pp_ip_ile": "Instruction survey (% positive)"}
 HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
 SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
-NYC_VIEW = pdk.ViewState(latitude=40.70, longitude=-73.95, zoom=10)  # all five boroughs
+NYC_VIEW = pdk.ViewState(latitude=40.73, longitude=-73.84, zoom=11.4)  # all five boroughs
 TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
 TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
 COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
@@ -382,22 +382,26 @@ def searchPage():
     """Search page: filters, address search, map and tiered school cards."""
     with st.sidebar:  # every filter keeps its value for the session, so a trip to the Compare page doesn't reset it
         st.header("Filters")
-        st.subheader("School type")
-        types = {code for label, code in SCHOOL_TYPES.items()
-                 if st.checkbox(label, value=label in DEFAULT_TYPES, key=f"type-{code}", persist_state="session")}
-        st.subheader("Grades")
-        bands = [b for b in GRADE_BANDS if st.checkbox(b, value=b == "Grades 1–5", key=f"band-{b}", persist_state="session")]
-        includeNeighbors = st.toggle("Include neighbouring districts", value=False,
-                                     key = "includeNeighbors",
-                                     persist_state = "session",
-                                     )
-        tolerance = st.slider("Neighbour tolerance (metres)", 0, 100, 10,
-                              help = "How far apart two boundaries may be and still touch",
-                              key = "tolerance",
-                              persist_state = "session",
-                              )
+        with st.expander("School type", expanded=True):
+            types = {code for label, code in SCHOOL_TYPES.items()
+                     if st.checkbox(label, value=label in DEFAULT_TYPES, key=f"type-{code}", persist_state="session")}
+
+        with st.expander("Grades", expanded=True):
+            bands = [b for b in GRADE_BANDS if st.checkbox(b, value=b == "Grades 1–5", key=f"band-{b}", persist_state="session")]
+
+        with st.container(border=True):
+            includeNeighbors = st.toggle("Include neighbouring districts", value=False,
+                                         key = "includeNeighbors",
+                                         persist_state = "session",
+                                         )
+            if includeNeighbors:
+                tolerance = st.slider("Neighbour tolerance (metres)", 0, 100, 10,
+                                      help = "How far apart two boundaries may be and still touch",
+                                      key = "tolerance",
+                                      persist_state = "session",
+                                      )
         st.subheader("Ranking")
-        with st.container(border=True):  # groups the ranking controls visually
+        with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
                                help = "Round values into buckets (5 → 100-95%, 95-90%, …) so near-equal schools tie; 0 = off",
                                key = "bucket",
