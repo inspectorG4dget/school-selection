@@ -1,6 +1,7 @@
 """Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
 import concurrent.futures
 import html
+import math
 import urllib.parse
 
 import pydeck as pdk
@@ -24,10 +25,12 @@ GRADE_BANDS = {"EL (EarlyLearn, infant–toddler)": ["EL"], "3K": ["3K"], "Pre-K
                "Grades 9–12": ["09", "10", "11", "12"], "SE (special-education seats)": ["SE"]}
 BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-education seats)": None}  # others: elementary
 LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
-TIER_COLORS = [[26, 152, 80], [102, 189, 99], [166, 217, 106], [254, 224, 139], [253, 174, 97], [244, 109, 67], [215, 48, 39]]
+TIER_RAMP = [[0, 104, 55], [102, 189, 99], [255, 255, 191], [253, 174, 97], [215, 48, 39]]  # best -> worst, evenly spaced
+TIER_COUNT = 7  # distinct tier colours; deeper tiers share the last
 UNRANKED_COLOR = [150, 150, 150]
 HOME_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>"  # black house, white outline
-            "<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5' stroke-linejoin='round'/></svg>")
+            "<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5'"
+            " stroke-linejoin='round'/></svg>")
 HOME_ICON = {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(HOME_SVG)}",  # IconLayer icon for the searched address
              "width": 64, "height": 64, "anchorY": 32}
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
@@ -46,6 +49,20 @@ COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categoric
 DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
 COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neighbour-tolerance slider's maximum)
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
+
+
+def rampColor(anchors, t):
+    """RGB colour at position t in [0, 1] along evenly spaced RGB anchors, interpolated linearly."""
+    i = min(int(t * (len(anchors) - 1)), len(anchors) - 2)  # segment containing t
+    f = t * (len(anchors) - 1) - i  # fraction of the way along that segment
+    return [round(a + (b - a) * f) for a, b in zip(anchors[i], anchors[i + 1])]
+
+
+TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
+               for n in range(1, TIER_COUNT + 1)]
+TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
+                        for n, (r, g, b) in enumerate(TIER_COLORS, 1)]
+                       + [f"<span style='color:rgb({','.join(map(str, UNRANKED_COLOR))})'>●</span> Unranked"])
 
 
 @st.cache_resource(show_spinner="Loading district and zone boundaries…")
@@ -562,6 +579,7 @@ def searchPage():
     clicked = event.selection.objects.get("schools", [])
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
+    st.caption(TIER_LEGEND, unsafe_allow_html=True)
     st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools · "
                f"Snapshot {year}")
 
