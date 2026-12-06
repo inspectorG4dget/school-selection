@@ -1,6 +1,7 @@
 """Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
 import concurrent.futures
 import html
+import urllib.parse
 
 import pydeck as pdk
 import shapely
@@ -25,6 +26,10 @@ BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-ed
 LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
 TIER_COLORS = [[26, 152, 80], [102, 189, 99], [166, 217, 106], [254, 224, 139], [253, 174, 97], [244, 109, 67], [215, 48, 39]]
 UNRANKED_COLOR = [150, 150, 150]
+HOME_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>"  # black house, white outline
+            "<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5' stroke-linejoin='round'/></svg>")
+HOME_ICON = {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(HOME_SVG)}",  # IconLayer icon for the searched address
+             "width": 64, "height": 64, "anchorY": 32}
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -542,11 +547,11 @@ def searchPage():
                             line_width_min_pixels = 1,
                             pickable = True,
                             ),
-                  pdk.Layer("ScatterplotLayer",  # the address itself, in black
-                            [location],
+                  pdk.Layer("IconLayer",  # the address itself, as a house
+                            [{**location, "icon": HOME_ICON}],
                             get_position = ["lon", "lat"],
-                            get_fill_color = [0, 0, 0],
-                            radius_min_pixels = 6,
+                            get_icon = "icon",
+                            get_size = 28,
                             ),
                   ]
     deck = pdk.Deck(layers=mapLayers,
