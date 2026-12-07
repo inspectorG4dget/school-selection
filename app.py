@@ -50,6 +50,42 @@ COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categoric
 DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
 COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neighbour-tolerance slider's maximum)
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
+LOCATE_CSS = """
+button { font: inherit; color: inherit; background: transparent; width: 100%; min-height: 2.5rem; white-space: nowrap;
+         border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 0.5rem; cursor: pointer; }
+button:hover:enabled { border-color: #ff4b4b; color: #ff4b4b; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+"""  # mimics Streamlit's default secondary button
+LOCATE_JS = """
+export default function({ parentElement, setTriggerValue }) {
+    const button = parentElement.querySelector("button");
+    const enable = (on, why) => { button.disabled = !on; button.title = why; };
+    if (!window.isSecureContext || !navigator.geolocation) {  // browsers only share location over HTTPS or on localhost
+        return enable(false, "Location needs an HTTPS connection");
+    }
+    enable(true, "Use my current location as the address");
+    navigator.permissions?.query({ name: "geolocation" }).then((status) => {  // grey out while the user has blocked location
+        const update = () => status.state === "denied"
+            ? enable(false, "Location access is blocked in your browser settings")
+            : enable(true, "Use my current location as the address");
+        update();
+        status.onchange = update;
+    });
+    button.onclick = () => {
+        button.disabled = true;  // until the browser answers
+        navigator.geolocation.getCurrentPosition(
+            (p) => { button.disabled = false; setTriggerValue("position", { lat: p.coords.latitude, lon: p.coords.longitude }); },
+            (e) => { button.disabled = false; setTriggerValue("error", e.message); },
+            { enableHighAccuracy: true, timeout: 15000 },
+        );
+    };
+}
+"""  # sends the browser's position (or its error message) to Python once per click
+locateButton = st.components.v2.component("locateButton",  # "📍 Use my location" button; result.position / result.error
+                                          html = "<button disabled>📍 Use my location</button>",
+                                          css = LOCATE_CSS,
+                                          js = LOCATE_JS,
+                                          )
 
 
 def rampColor(anchors, t):
@@ -497,6 +533,21 @@ def refreshButton():
     st.cache_resource.clear()
 
 
+def useMyLocation():
+    """
+    Locate button's callback (runs before the rerun, so before the searchbox is drawn): store the reverse-geocoded
+    position and drop the searchbox's state, so it is re-created empty and shows the found address as its text.
+    """
+    position = st.session_state.locateButton.position
+    st.session_state.myLocation = geocode.reverse(position["lat"], position["lon"])
+    del st.session_state.addressSearch
+
+
+def forgetMyLocation():
+    """Searchbox callback: a picked or cleared address replaces the located one."""
+    st.session_state.myLocation = None
+
+
 def searchPage():
     """Search page: filters, address search, map and tiered school cards."""
     with st.sidebar:  # every filter keeps its value for the session, so a trip to the Compare page doesn't reset it
@@ -534,10 +585,21 @@ def searchPage():
                                   persist_state = "session",
                                   )
 
-    location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
-                                                placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
-                                                key = "addressSearch",
-                                                )
+    myLocation = st.session_state.get("myLocation")  # set by the locate button's callback, before this rerun
+    search, locate = st.columns([6, 1], vertical_alignment="center")
+    with search:
+        location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
+                                                    placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
+                                                    default_searchterm = myLocation["label"] if myLocation is not None else "",
+                                                    submit_function = lambda _picked: forgetMyLocation(),  # a picked address wins
+                                                    reset_function = forgetMyLocation,  # so does clearing the box
+                                                    key = "addressSearch",
+                                                    )
+    with locate:
+        located = locateButton(key="locateButton", on_position_change=useMyLocation, on_error_change=lambda: None)
+    if located.error is not None:
+        st.warning(f"Couldn't get your location: {located.error}")
+    location = location if location is not None else myLocation
     levels = {BAND_LEVEL.get(b, "elementary") for b in bands} - {None}
     area = findArea(location["lat"], location["lon"], tolerance, levels, includeNeighbors) if location is not None else None
     if location is not None and area is None:

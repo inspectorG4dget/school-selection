@@ -3,8 +3,9 @@ import requests
 
 import db
 
-URL = "https://geosearch.planninglabs.nyc/v2/"  # + "search" (best match) or "autocomplete" (type-ahead)
+URL = "https://geosearch.planninglabs.nyc/v2/"  # + "search" (best match), "autocomplete" (type-ahead) or "reverse"
 MIN_TYPED = 3  # characters typed before suggestions are requested
+REVERSE_SIZE = 20  # nearby places a reverse lookup fetches; the nearest are often park or building names with no street address
 
 
 def toLocation(feature):
@@ -34,6 +35,24 @@ def suggest(typed):
     response = requests.get(f"{URL}autocomplete", params={"text": typed}, headers=db.HEADERS, timeout=db.TIMEOUT)
     response.raise_for_status()
     return [(f["properties"]["label"], toLocation(f)) for f in response.json()["features"]]
+
+
+def reverse(lat, lon):
+    """
+    Nearest street address to a point, e.g. the browser's position (not cached: points vary).
+    :param lat: float. latitude
+    :param lon: float. longitude
+    :return: dict with lat, lon and label of the nearest place with a house number (as geocode returns it), or the point
+             itself labelled with its coordinates when no such address is nearby
+    """
+    response = requests.get(f"{URL}reverse",
+                            params = {"point.lat": lat, "point.lon": lon, "size": REVERSE_SIZE},
+                            headers = db.HEADERS,
+                            timeout = db.TIMEOUT,
+                            )
+    response.raise_for_status()
+    feature = next((f for f in response.json()["features"] if f["properties"].get("housenumber")), None)  # nearest first
+    return toLocation(feature) if feature is not None else {"lat": lat, "lon": lon, "label": f"{lat:.5f}, {lon:.5f}"}
 
 
 def schoolAddress(school):
