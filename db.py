@@ -3,19 +3,23 @@ import contextlib
 import json
 import os
 import sqlite3
+import time
 
 import requests
 
 DBPATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DataFiles", "schools.db")
 TIMEOUT = 60  # seconds per HTTP request
 HEADERS = {"User-Agent": "school-selection/0.1"}  # generic client name, no personal details
+RETRIES = 4  # attempts per request while the server answers 5xx (NYC Open Data often returns a passing 503)
 
 
 def connect():
-    """Open the cache database, creating the folder and table on first use."""
+    """Open the cache database, creating the folder and the cache and eligibility tables on first use."""
     os.makedirs(os.path.dirname(DBPATH), exist_ok=True)
     answer = sqlite3.connect(DBPATH, timeout=30)
     answer.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT)")
+    answer.execute("CREATE TABLE IF NOT EXISTS eligibility"  # every version of the bus-eligibility table; kept by clear()
+                   " (hash TEXT PRIMARY KEY, rawText TEXT, parsed TEXT, storedAt TEXT)")
     return answer
 
 
@@ -41,22 +45,27 @@ def clear():
     execute("DELETE FROM cache")
 
 
-def cachedGet(key, url, params=None, text=False):
+def cachedGet(key, url, params=None, text=False, parse=None):
     """
     Return the response for url from the cache, fetching and caching it on a miss.
     :param key: str. cache key, unique per logical request
     :param url: str. URL to GET
     :param params: dict or None. query-string parameters
     :param text: bool. True to cache the body as text, False to parse it as JSON
+    :param parse: function or None. turns the raw body (bytes) into the JSON-serialisable value to cache, overriding text
     :return: str, dict or list, or None when the server answers 404
     """
     answer = get(key)
     if answer is not None:
         return answer
-    response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+    for attempt in range(RETRIES):
+        response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+        if response.status_code < 500:
+            break
+        time.sleep(2 ** attempt if attempt < RETRIES - 1 else 0)  # 1, 2, 4 s between attempts; no wait after the last
     if response.status_code == 404:
         return None  # not cached, so a later publication is picked up
     response.raise_for_status()
-    answer = response.text if text else response.json()
+    answer = parse(response.content) if parse is not None else response.text if text else response.json()
     put(key, answer)
     return answer

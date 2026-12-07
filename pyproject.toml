@@ -10,7 +10,8 @@ dependencies = [
     "streamlit (>=1.67.0,<2.0.0)",
     "shapely (>=2.2.0,<3.0.0)",
     "requests (>=2.34.2,<3.0.0)",
-    "streamlit-searchbox (>=0.1.24,<0.2.0)"
+    "streamlit-searchbox (>=0.1.24,<0.2.0)",
+    "anthropic (>=2.17.0,<3.0.0)"
 ]
 
 
@@ -20,7 +21,15 @@ build-backend = "poetry.core.masonry.api"
 
 [dependency-groups]
 dev = [
-    "pytest (>=9.2.0,<10.0.0)"
+    "pytest (>=9.2.0,<10.0.0)",
+    "flake8 (==7.3.0)",
+    "flake8-commas (==4.0.0)",
+    "flake8-multiline-equals (==1.2.0)",
+    "flake8-print (==5.0.0)",
+    "flake8-todo (==0.7)",
+    "pep8-naming (==0.15.1)",
+    "pydoclint (==0.7.3)",
+    "pyflakes (==3.4.0)"
 ]
 
 [tool.poetry]

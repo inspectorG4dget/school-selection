@@ -5,6 +5,8 @@ services:
       - "8501:8501"
     volumes:
       - school-data:/app/DataFiles  # SQLite cache persists across container runs
+    environment:
+      - ANTHROPIC_API_KEY  # passed through from the shell when set; parses the bus-eligibility table (optional)
     restart: unless-stopped
 
 volumes:

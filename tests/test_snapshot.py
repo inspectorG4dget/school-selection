@@ -35,10 +35,10 @@ def testMetricDefinitions(monkeypatch):
     monkeypatch.setattr(snapshot.db, "cachedGet", lambda _key, _url, params=None, text=False: LAYOUT)
     metrics = snapshot.metricDefinitions(2025)["ES"]
     assert [(m["key"], m["cityKey"]) for m in metrics] == [("val_prof_pct_ela_all", "cavg_prof_pct_ela_all"),
-                                                         ("p_q1_p_raw", "city_p_q1_p_raw"),
-                                                         ("prte_lre_all", None),
-                                                         ("val_attendance_k8_all", None),
-                                                         ]
+                                                           ("p_q1_p_raw", "city_p_q1_p_raw"),
+                                                           ("prte_lre_all", None),
+                                                           ("val_attendance_k8_all", None),
+                                                           ]
     assert metrics[0]["label"] == "English — of students met standards"
     assert metrics[1]["label"] == "English — What percentage of families say  things?"
     assert metrics[0]["heading"] == "English"

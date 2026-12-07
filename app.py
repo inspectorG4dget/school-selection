@@ -1,19 +1,26 @@
 """Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
 import concurrent.futures
 import html
+import logging
+import math
+import urllib.parse
 
 import pydeck as pdk
+import requests
 import shapely
 import shapely.geometry
 import streamlit as st
 import streamlit_searchbox
 
 import db
+import eligibility
 import geocode
 import geometry
 import ranking
+import schoolBus
 import schoolSearch
 import snapshot
+import transit
 
 SCHOOL_TYPES = {"DOE": "DOE", "Charter": "Charter", "District 75": "D75", "Transfer": "Transfer",  # checkbox -> type code
                 "Pre-K Center": "PKC", "Community Early-Ed (NYCEEC)": "NYCEEC"}
@@ -23,8 +30,15 @@ GRADE_BANDS = {"EL (EarlyLearn, infant–toddler)": ["EL"], "3K": ["3K"], "Pre-K
                "Grades 9–12": ["09", "10", "11", "12"], "SE (special-education seats)": ["SE"]}
 BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-education seats)": None}  # others: elementary
 LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
-TIER_COLORS = [[26, 152, 80], [102, 189, 99], [166, 217, 106], [254, 224, 139], [253, 174, 97], [244, 109, 67], [215, 48, 39]]
+TIER_RAMP = [[0, 104, 55], [102, 189, 99], [255, 255, 191], [253, 174, 97], [215, 48, 39]]  # best -> worst, evenly spaced
+TIER_COUNT = 7  # distinct tier colours; deeper tiers share the last
 UNRANKED_COLOR = [150, 150, 150]
+NO_SNAPSHOT_TYPES = {"PKC", "NYCEEC"}  # directory types that never get a School Quality Snapshot
+HOME_SHAPE = ("<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5'"  # black house,
+              " stroke-linejoin='round'/>")  # white outline
+STOP_OUTLINE = "fill='white' stroke='rgb(60,60,60)' stroke-width='2.5' stroke-linejoin='round'"  # apart from school dots
+STOP_SHAPES = {"subway": f"<path d='M12 3 22 20H2z' {STOP_OUTLINE}/>",  # triangle
+               "bus": f"<rect x='4' y='4' width='16' height='16' {STOP_OUTLINE}/>"}  # square
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -35,12 +49,79 @@ HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
 SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
 NYC_VIEW = pdk.ViewState(latitude=40.73, longitude=-73.84, zoom=11.4)  # all five boroughs
 TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
+TABS_KEY = "schoolTabs"  # session key of the selected tab's label
+SCHOOL_KINDS = {"ES": "elementary schools", "MS": "middle schools", "HS": "high schools",  # tab -> its schools, in tooltips
+                "HST": "transfer high schools", "EC": "early childhood schools", "D75": "District 75 schools",
+                "Unranked": "unranked schools"}
+TOOLTIP_RULE = "─" * 40  # separates the schools sharing one map point (values are escaped, so no <hr>)
 TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
 COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
                   "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
 DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
 COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neighbour-tolerance slider's maximum)
+TRANSIT_LABELS = {"subway": "subway lines", "bus": "bus routes"}  # transit mode -> sidebar toggle wording
+STOP_SIZE = {"subway": 16, "bus": 11}  # icon pixels: stations stand out from bus stops
+ROUTE_WIDTH = {"subway": 7, "bus": 2}  # pixels: thin bus lines drawn over thick subway lines keep both visible
+METERS_PER_MILE = 1609.344
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
+LOCATE_CSS = """
+button { font: inherit; color: inherit; background: transparent; width: 100%; min-height: 2.5rem; white-space: nowrap;
+         border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 0.5rem; cursor: pointer; }
+button:hover:enabled { border-color: #ff4b4b; color: #ff4b4b; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+"""  # mimics Streamlit's default secondary button
+LOCATE_JS = """
+export default function({ parentElement, setTriggerValue }) {
+    const button = parentElement.querySelector("button");
+    const enable = (on, why) => { button.disabled = !on; button.title = why; };
+    if (!window.isSecureContext || !navigator.geolocation) {  // browsers only share location over HTTPS or on localhost
+        return enable(false, "Location needs an HTTPS connection");
+    }
+    enable(true, "Use my current location as the address");
+    navigator.permissions?.query({ name: "geolocation" }).then((status) => {  // grey out while the user has blocked location
+        const update = () => status.state === "denied"
+            ? enable(false, "Location access is blocked in your browser settings")
+            : enable(true, "Use my current location as the address");
+        update();
+        status.onchange = update;
+    });
+    button.onclick = () => {
+        button.disabled = true;  // until the browser answers
+        navigator.geolocation.getCurrentPosition(
+            (p) => { button.disabled = false; setTriggerValue("position", { lat: p.coords.latitude, lon: p.coords.longitude }); },
+            (e) => { button.disabled = false; setTriggerValue("error", e.message); },
+            { enableHighAccuracy: true, timeout: 15000 },
+        );
+    };
+}
+"""  # sends the browser's position (or its error message) to Python once per click
+locateButton = st.components.v2.component("locateButton",  # "📍 Use my location" button; result.position / result.error
+                                          html = "<button disabled>📍 Use my location</button>",
+                                          css = LOCATE_CSS,
+                                          js = LOCATE_JS,
+                                          )
+
+
+def rampColor(anchors, t):
+    """RGB colour at position t in [0, 1] along evenly spaced RGB anchors, interpolated linearly."""
+    i = min(int(t * (len(anchors) - 1)), len(anchors) - 2)  # segment containing t
+    f = t * (len(anchors) - 1) - i  # fraction of the way along that segment
+    return [round(a + (b - a) * f) for a, b in zip(anchors[i], anchors[i + 1])]
+
+
+def svgIcon(shape):
+    """IconLayer icon, anchored at its centre, from the markup of a shape drawn in a 24×24 box."""
+    svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>{shape}</svg>"
+    return {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(svg)}", "width": 64, "height": 64, "anchorY": 32}
+
+
+HOME_ICON = svgIcon(HOME_SHAPE)  # the searched address
+STOP_ICONS = {mode: svgIcon(shape) for mode, shape in STOP_SHAPES.items()}
+TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
+               for n in range(1, TIER_COUNT + 1)]
+TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
+                        for n, (r, g, b) in enumerate(TIER_COLORS, 1)]
+                       + [f"<span style='color:rgb({','.join(map(str, UNRANKED_COLOR))})'>●</span> Unranked"])
 
 
 @st.cache_resource(show_spinner="Loading district and zone boundaries…")
@@ -73,6 +154,64 @@ def districtColors(shapes, numbers):
     return {n: DISTRICT_COLORS[c] for n, c in answer.items()}
 
 
+@st.cache_resource(show_spinner="Loading MTA routes (the first time downloads and reads the MTA's schedules, up to a minute)…")
+def loadTransit(mode):
+    """Every route (with its shapely shape) and stop of one transit mode, built once per session."""
+    return transit.network(mode)
+
+
+@st.cache_resource(ttl="1d", show_spinner="Loading school bus data (the first time takes about a minute)…")
+def loadSchoolBus():
+    """
+    School-bus data, reloaded daily: eligibility rules (the city's table, re-parsed by Claude when it changes) and, for
+    the newest school year, stop-to-school schools, their routes and their logged delays (OPT open data).
+    :return: dict with rules (list or None) and, unless the OPT data couldn't be read, year, stopToSchool, routes, delays
+    """
+    answer = {"rules": eligibility.refresh()}
+    try:
+        year = schoolBus.latestYear()
+        answer |= {"year": year, "stopToSchool": schoolBus.stopToSchool(year), "routes": schoolBus.routes(year),
+                   "delays": schoolBus.delays(year)}
+    except requests.RequestException as e:  # route and delay lines stay hidden until the next daily reload
+        logging.warning(f"School bus data not loaded: {e = }")
+    return answer
+
+
+def busLines(school, codes, bus, home):
+    """
+    Text lines on a school's yellow-bus service: its stop-to-school routes and logged delays (OPT data), and the
+    estimated eligibility of each selected grade it serves, at the straight-line distance from home.
+    :param school: dict. directory record with district, locationCode, gradeSet, lat and lon
+    :param codes: set of str. grade codes of the selected bands
+    :param bus: dict. from loadSchoolBus
+    :param home: (float, float). the address's (lat, lon)
+    :return: list of str
+    """
+    answer = []
+    code = schoolBus.optCode(school)
+    if "year" in bus and code not in bus["stopToSchool"]:
+        answer.append(f"🚌 No stop-to-school yellow bus listed ({bus['year']})")
+    elif "year" in bus:
+        routes = bus["routes"].get(code, [])
+        answer += [(f"🚌 {len(routes)} yellow bus route{'s' if len(routes) != 1 else ''} ({bus['year']}): {', '.join(routes)}"
+                    if routes else f"🚌 Yellow bus service ({bus['year']}): route numbers not published"),
+                   f"⏱️ {bus['delays'].get(code, 0)} general-ed bus delays or breakdowns logged ({bus['year']})"]
+    if bus["rules"] is None:
+        return answer  # no eligibility table was ever parsed
+    miles = geometry.meters(*home, school["lat"], school["lon"]) / METERS_PER_MILE
+    runs = []  # [first grade, last grade, service] over consecutive grades sharing a service
+    for grade in sorted(0 if c == "0K" else int(c) for c in codes & school["gradeSet"] if c == "0K" or c.isdigit()):
+        service = eligibility.service(bus["rules"], grade, miles)
+        if runs and runs[-1][1] == grade - 1 and runs[-1][2] == service:
+            runs[-1][1] = grade
+            continue
+        runs.append([grade, grade, service])
+    runs = [(first, last, service) for first, last, service in runs if service is not None]
+    answer += [f"Bus eligibility at {miles:.2f} mi (straight line, estimated):"] if runs else []
+    return answer + [f"{'K' if first == 0 else first}{f'–{last}' if last != first else ''}: {eligibility.SERVICES[service]}"
+                     for first, last, service in runs]
+
+
 @st.cache_data(show_spinner="Loading the school directory…")
 def loadDirectory():
     """Return every school in the schoolsearch.schools.nyc directory."""
@@ -81,11 +220,15 @@ def loadDirectory():
 
 @st.cache_data(show_spinner=False)
 def loadSnapshotMeta(year):
-    """Return the Snapshot index grouped by location code (e.g. K289 -> its rows) and the metric definitions per layout."""
+    """
+    Return the Snapshot index grouped by location code (e.g. K289 -> its rows), the metric definitions per layout, and the
+    location codes in next year's index (published ahead of its embargoed reports, so it names schools whose first report is due).
+    """
     index = {}
     for row in snapshot.schoolIndex(year):
         index.setdefault(row["dbn"][2:], []).append(row)
-    return index, snapshot.metricDefinitions(year)
+    upcoming = snapshot.schoolIndex(year + 1)  # None until next year's index is published
+    return index, snapshot.metricDefinitions(year), {r["dbn"][2:] for r in upcoming} if upcoming is not None else set()
 
 
 def hasSchool(feature):
@@ -160,6 +303,9 @@ def locateSchool(school):
 def candidates(area, types, bands):
     """
     Schools of the selected types serving any selected grade, located inside the address's district or a neighbour.
+    :param area: dict. from findArea (its union shape bounds the search)
+    :param types: set of str. selected school type codes (see SCHOOL_TYPES)
+    :param bands: list of str. selected grade bands (keys of GRADE_BANDS)
     :return: list of dict. directory records with lat, lon, gradeSet and partial (bands only partly served) added
     """
     codes = {c for b in bands for c in GRADE_BANDS[b]}
@@ -175,25 +321,61 @@ def candidates(area, types, bands):
 def rankSchools(schools, year, bucket=0, byHeading=False):
     """
     Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
+    :param schools: list of dict. candidate directory records (from candidates)
+    :param year: int. Snapshot year
     :param bucket: float. bucket width on the 0-1 scale (see ranking.rankVectors); 0 ranks on exact values
     :param byHeading: bool. True ranks on each heading's average instead of every metric separately
-    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts)
+    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts with "reasons" (list of str) added)
     """
-    index, definitions = loadSnapshotMeta(year)
+    index, definitions, upcoming = loadSnapshotMeta(year)
     reports = [(s, row) for s in schools for row in index.get(s["locationCode"], [])]
     datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]), reports)
-    entries, reported = {}, set()
+    entries = {}
+    reasons = {s["locationCode"]: [noSnapshotReason(s, year, upcoming)] for s in schools if s["locationCode"] not in index}
     for (s, row), data in zip(reports, datas):
-        for tab in snapshot.TABS.get(row["school_type"], []) if data else []:
+        if not data:
+            reasons.setdefault(s["locationCode"], []).append(f"Its {year} Snapshot is listed but the report couldn't be loaded.")
+            continue
+        if row["school_type"] not in snapshot.TABS:
+            reasons.setdefault(s["locationCode"], []).append(f"This school type ({row['school_type']}) "
+                                                             "isn't covered by any ranking.")
+            continue
+        for tab in snapshot.TABS[row["school_type"]]:
             entries.setdefault(tab, []).append({"school": s, "row": row, "data": data, "tab": tab})
-            reported.add(s["locationCode"])
-    tabs, unranked = {}, {s["locationCode"]: s for s in schools if s["locationCode"] not in reported}
+    tabs = {}
     for tab in snapshot.TAB_NAMES:
         tiers, rest = ranking.rankTab(entries.get(tab, []), definitions[tab], bucket=bucket, byHeading=byHeading)
-        unranked.update({e["school"]["locationCode"]: e["school"] for e in rest})
+        for e in rest:
+            reasons.setdefault(e["school"]["locationCode"], []).append(noComparisonReason(e))
         tabs.update({tab: tiers} if tiers else {})
     ranked = {e["school"]["locationCode"] for tiers in tabs.values() for tier in tiers for e in tier}
-    return tabs, [s for code, s in unranked.items() if code not in ranked]  # a K-8 unranked in one tab may rank in another
+    return tabs, [{**s, "reasons": list(dict.fromkeys(reasons[s["locationCode"]]))}  # dict.fromkeys: drop repeats, keep order
+                  for s in schools
+                  if s["locationCode"] in reasons and s["locationCode"] not in ranked]  # a K-8 may rank in one tab only
+
+
+def noSnapshotReason(school, year, upcoming):
+    """
+    Why a school has no Snapshot report at all: its type is never covered, it is new with its first report still
+    embargoed, or (when the data can't tell) it may have opened after the latest report.
+    :param school: dict. directory record
+    :param year: int. the Snapshot year being ranked
+    :param upcoming: set of str. location codes in next year's Snapshot index
+    :return: str. one sentence for the Unranked tab
+    """
+    if school["type"] in NO_SNAPSHOT_TYPES:
+        return "Pre-K centres and NYCEEC sites aren't covered by School Quality Snapshots."
+    if school["locationCode"] in upcoming:
+        return f"New school: its first Snapshot ({year + 1}) hasn't been released yet."
+    return f"No School Quality Snapshot published for {year}. The school may have opened after that report."
+
+
+def noComparisonReason(entry):
+    """Why a school with a Snapshot report can't be ranked in the entry's tab: no metric has both a value and a city average."""
+    tab, published = snapshot.TAB_NAMES[entry["tab"]], sum(v is not None for v in entry["values"].values())
+    return (f"{tab}: every metric is suppressed or missing, so it can't be compared with the city average." if not published
+            else f"{tab}: {published} of {len(entry['values'])} metrics published, "
+                 "but none of them has a city average to compare against.")
 
 
 def shortLabel(key, label):
@@ -219,13 +401,13 @@ def formatDelta(key, value, city):
     return f"{'🟢' if delta > 0 else '🔴' if delta < 0 else '⚪'} {text}"
 
 
-def schoolHeader(school, link=None):
-    """HTML title line: name, ⚠️ for partly served bands (hover lists the grades served), 🔗 to the Snapshot page."""
+def schoolHeader(school, link=None, year=None):
+    """HTML title line: name, ⚠️ for partly served bands (hover lists the grades served), 🔗 to the year's Snapshot page."""
     answer = f"<b>{html.escape(school['name'])}</b>"
     if school["partial"]:
         served = ", ".join(gradeLabel(g) for g in school["grades"].split(","))
         answer += f" <span title='Serves: {served}'>⚠️</span>"
-    return answer if link is None else f"{answer} <a href='{link}' target='_blank' title='Open Snapshot'>🔗</a>"
+    return answer if link is None else f"{answer} <a href='{link}' target='_blank' title='Open Snapshot ({year})'>🔗</a>"
 
 
 def schoolDetails(school):
@@ -253,8 +435,10 @@ def renderCard(entry, year):
                       persist_state = "session",  # kept while hidden, and read by the Compare page
                       )
         dbn = f"<span style='color:gray'>{row['dbn']}</span>"
-        title.markdown(f"{schoolHeader(school, link)} {dbn}{badges}", unsafe_allow_html=True)
+        title.markdown(f"{schoolHeader(school, link, year)} {dbn}{badges}", unsafe_allow_html=True)
         st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
+        if school["bus"]:
+            st.caption("  \n".join(school["bus"]))  # markdown line breaks
         table = [{"Metric": m["label"],
                   "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
                           else formatValue(m["key"], entry["values"][m["key"]])),
@@ -324,7 +508,7 @@ def comparePage():
     the schools ticked on the search page) and the same charts as the Compare dialog, on the schools' own values only.
     """
     year = snapshot.latestYear()
-    index, definitions = loadSnapshotMeta(year)
+    index, definitions, _upcoming = loadSnapshotMeta(year)
     reports = {}  # tab -> dbn -> Snapshot index row
     for row in (row for rows in index.values() for row in rows):
         for tab in snapshot.TABS.get(row["school_type"], []):
@@ -376,12 +560,40 @@ def tooltipFields(school, entries, headline):
     lines = [schoolDetails(school)]
     if school["partial"]:
         lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
+    lines += school["bus"]
     for e in entries:
         lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
         lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
                   for m in e["metrics"] if m["key"] in headline]
     lines += [] if entries else ["Unranked (no Snapshot data)"]
     return {"name": f"{school['name']}{' ⚠️' if school['partial'] else ''}", "body": "\n".join(lines)}
+
+
+def bestTier(school, entriesBySchool):
+    """The school's best tier across its tabs, or None if it is unranked."""
+    return min((e["tier"] for e in entriesBySchool.get(school["locationCode"], [])), default=None)
+
+
+def mapPoint(schools, entriesBySchool, headline, kind):
+    """
+    One map point for the schools at one location: coloured by the best tier among them, selecting that school when
+    clicked, and with a tooltip listing every school there, best first, separated by rules.
+    :param schools: list of dict. directory records sharing lat and lon
+    :param entriesBySchool: dict. location code -> the school's ranked entries (in the selected tab only)
+    :param headline: set of str. metric keys to list in the tooltip
+    :param kind: str. what the schools are, plural (e.g. "elementary schools"), for the tooltip title of a shared point
+    :return: dict. the point's code, lat, lon, color, name and body
+    """
+    tiers = {s["locationCode"]: bestTier(s, entriesBySchool) for s in schools}
+    schools = sorted(schools, key=lambda s: tiers[s["locationCode"]] if tiers[s["locationCode"]] is not None else math.inf)
+    tier = tiers[schools[0]["locationCode"]]
+    fields = [tooltipFields(s, entriesBySchool.get(s["locationCode"], []), headline) for s in schools]
+    answer = {"code": schools[0]["locationCode"], "lat": schools[0]["lat"], "lon": schools[0]["lon"], **fields[0],
+              "color": TIER_COLORS[min(tier, len(TIER_COLORS)) - 1] if tier is not None else UNRANKED_COLOR}
+    if len(fields) == 1:
+        return answer
+    return answer | {"name": f"{len(fields)} {kind} at this address",
+                     "body": f"\n{TOOLTIP_RULE}\n".join(f"{f['name']}\n{f['body']}" for f in fields)}
 
 
 def mapFeature(feature, district, level=None):
@@ -427,6 +639,64 @@ def polygonLayer(features, fillColor=None, dashed=False):
                      )
 
 
+def transitLayers(modes, area, location, schools):
+    """
+    Map layers for the shown transit modes: the routes crossing the area (express buses only when they link home and a
+    school) and, around home and each school, the nearest stops of those routes.
+    :param modes: list of str. transit modes to show (keys of TRANSIT_LABELS); none gives no layers
+    :param area: shapely geometry. the searched district, plus its neighbours when they are shown
+    :param location: dict. the searched address (lat, lon)
+    :param schools: list of dict. directory records of the schools on the map (lat, lon)
+    :return: list of pdk.Layer
+    """
+    if not modes:
+        return []
+    networks = [loadTransit(m) for m in modes]
+    stops = {i: s for n in networks for i, s in n["stops"].items()}
+    homeAndSchools = [(location["lat"], location["lon"])] + [(s["lat"], s["lon"]) for s in schools]
+    routes = transit.shownRoutes({i: r for n in networks for i, r in n["routes"].items()}, stops, area, homeAndSchools[0],
+                                 homeAndSchools[1:])
+    paths = [{"path": p, "color": r["color"], "width": ROUTE_WIDTH[r["mode"]]}
+             for r in sorted(routes.values(), key=lambda r: r["mode"] == "bus") for p in r["paths"]]  # buses over subway
+    markers = [{**stops[i], "icon": STOP_ICONS[stops[i]["mode"]], "size": STOP_SIZE[stops[i]["mode"]],
+                "body": "\n".join([f"{'Subway station' if stops[i]['mode'] == 'subway' else 'Bus stop'}:"]  # one line per route
+                                  + [f"{routes[r]['name']} · {routes[r]['longName']}" for r in served])}
+               for i, served in transit.nearestStops(routes, stops, homeAndSchools).items()]
+    return [pdk.Layer("PathLayer",
+                      paths,
+                      id = "routes",
+                      get_path = "path",
+                      get_color = "color",
+                      get_width = "width",
+                      width_units = "'pixels'",  # quoted: pydeck turns bare strings into data accessors
+                      cap_rounded = True,
+                      joint_rounded = True,  # not pickable: the stops' tooltips name the routes
+                      ),
+            pdk.Layer("IconLayer",  # subway stations as triangles, bus stops as squares
+                      markers,
+                      id = "stops",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = "size",
+                      pickable = True,
+                      ),
+            ]
+
+
+def activeTabLabel(labels):
+    """
+    The label of the selected school tab, which decides the schools on the map. The tab labels carry counts that change
+    with the filters, so the stored selection is matched by tab name and stored back with the current count.
+    :param labels: list of str. this run's tab labels, e.g. "Elementary (12)"
+    :return: str. the selected label; the first one when no tab was selected yet
+    """
+    stored = st.session_state.get(TABS_KEY)
+    name = stored.rsplit(" (", 1)[0] if stored is not None else None
+    answer = next((label for label in labels if label.rsplit(" (", 1)[0] == name), labels[0])
+    st.session_state[TABS_KEY] = answer  # set before the tabs are drawn, so they open on it
+    return answer
+
+
 def refreshButton():
     """Sidebar button that clears the local cache so everything is re-downloaded on demand; drawn last in the sidebar."""
     if not st.sidebar.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
@@ -434,6 +704,21 @@ def refreshButton():
     db.clear()
     st.cache_data.clear()
     st.cache_resource.clear()
+
+
+def useMyLocation():
+    """
+    Locate button's callback (runs before the rerun, so before the searchbox is drawn): store the reverse-geocoded
+    position and drop the searchbox's state, so it is re-created empty and shows the found address as its text.
+    """
+    position = st.session_state.locateButton.position
+    st.session_state.myLocation = geocode.reverse(position["lat"], position["lon"])
+    del st.session_state.addressSearch
+
+
+def forgetMyLocation():
+    """Searchbox callback: a picked or cleared address replaces the located one."""
+    st.session_state.myLocation = None
 
 
 def searchPage():
@@ -449,7 +734,8 @@ def searchPage():
 
         zoneSlot = st.container()  # placeholder: the zone checkboxes need the area, which is only known after the search
         with st.container(border=True):
-            includeNeighbors = st.toggle("Include neighbouring districts", value=False,
+            includeNeighbors = st.toggle("Include neighbouring districts",
+                                         value = False,
                                          key = "includeNeighbors",
                                          persist_state = "session",
                                          )
@@ -460,6 +746,9 @@ def searchPage():
                                       key = "tolerance",
                                       persist_state = "session",
                                       )
+        with st.expander("Public transit", expanded=True):
+            modes = [m for m, label in TRANSIT_LABELS.items()
+                     if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
@@ -467,16 +756,28 @@ def searchPage():
                                key = "bucket",
                                persist_state = "session",
                                )
-            byHeading = st.toggle("Average scores within a heading", value=False,
+            byHeading = st.toggle("Average scores within a heading",
+                                  value = False,
                                   help = "Rank on each Snapshot heading's average (e.g. Math, Attendance), not every metric",
                                   key = "byHeading",
                                   persist_state = "session",
                                   )
 
-    location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
-                                                placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
-                                                key = "addressSearch",
-                                                )
+    myLocation = st.session_state.get("myLocation")  # set by the locate button's callback, before this rerun
+    search, locate = st.columns([6, 1], vertical_alignment="center")
+    with search:
+        location = streamlit_searchbox.st_searchbox(geocode.suggest,  # NYC GeoSearch type-ahead; returns the picked location dict
+                                                    placeholder = "Your address, e.g. 280 Albany Ave, Brooklyn",
+                                                    default_searchterm = myLocation["label"] if myLocation is not None else "",
+                                                    submit_function = lambda _picked: forgetMyLocation(),  # a picked address wins
+                                                    reset_function = forgetMyLocation,  # so does clearing the box
+                                                    key = "addressSearch",
+                                                    )
+    with locate:
+        located = locateButton(key="locateButton", on_position_change=useMyLocation, on_error_change=lambda: None)
+    if located.error is not None:
+        st.warning(f"Couldn't get your location: {located.error}")
+    location = location if location is not None else myLocation
     levels = {BAND_LEVEL.get(b, "elementary") for b in bands} - {None}
     area = findArea(location["lat"], location["lon"], tolerance, levels, includeNeighbors) if location is not None else None
     if location is not None and area is None:
@@ -489,15 +790,14 @@ def searchPage():
     year = snapshot.latestYear()
     with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
         schools = candidates(area, types, bands)
+        bus, codes = loadSchoolBus(), {c for b in bands for c in GRADE_BANDS[b]}
+        for s in schools:
+            s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"]))  # shown on the cards and the map
         tabs, unranked = rankSchools(schools, year, bucket / 100, byHeading)
     for tab, tiers in tabs.items():
         for n, tier in enumerate(tiers, 1):
             for e in tier:
                 e["tier"] = n
-    entriesBySchool = {}
-    for tiers in tabs.values():
-        for e in (e for tier in tiers for e in tier):
-            entriesBySchool.setdefault(e["school"]["locationCode"], []).append(e)
 
     definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
     with headlineSlot:
@@ -525,11 +825,17 @@ def searchPage():
                                    LEVEL_COLORS[level],
                                    dashed = True,
                                    )]
-    points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
-               "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
-                         if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),
-               **tooltipFields(s, entriesBySchool.get(s["locationCode"], []), set(headline)),
-               } for s in schools]
+    tabCodes = list(tabs) + (["Unranked"] if unranked else [])
+    labels = [f"{snapshot.TAB_NAMES[t]} ({sum(map(len, tabs[t]))})" if t in tabs else f"Unranked ({len(unranked)})"
+              for t in tabCodes]
+    active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
+    shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
+    tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
+    mapLayers += transitLayers(modes, area["union"], location, shown)
+    byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
+    for s in shown:
+        byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
+    points = [mapPoint(group, tabEntries, set(headline), SCHOOL_KINDS[active]) for group in byPlace.values()]
     mapLayers += [pdk.Layer("ScatterplotLayer",
                             points,
                             id = "schools",
@@ -542,14 +848,14 @@ def searchPage():
                             line_width_min_pixels = 1,
                             pickable = True,
                             ),
-                  pdk.Layer("ScatterplotLayer",  # the address itself, in black
-                            [location],
+                  pdk.Layer("IconLayer",  # the address itself, as a house
+                            [{**location, "icon": HOME_ICON}],
                             get_position = ["lon", "lat"],
-                            get_fill_color = [0, 0, 0],
-                            radius_min_pixels = 6,
+                            get_icon = "icon",
+                            get_size = 28,
                             ),
                   ]
-    deck = pdk.Deck(layers=mapLayers,
+    deck = pdk.Deck(layers = mapLayers,
                     initial_view_state = pdk.ViewState(latitude=location["lat"], longitude=location["lon"], zoom=12),
                     tooltip = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}},
                     )
@@ -557,17 +863,15 @@ def searchPage():
     clicked = event.selection.objects.get("schools", [])
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
-    st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools · "
+    st.caption(TIER_LEGEND, unsafe_allow_html=True)
+    st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools "
+               f"({len(shown)} on the map, from the selected tab) · "
                f"Snapshot {year}")
 
-    tabCodes = list(tabs) + (["Unranked"] if unranked else [])
     if not tabCodes:
         st.info("No schools match these filters.")
         st.stop()
-    labels = [f"{snapshot.TAB_NAMES[t]} ({sum(map(len, tabs[t]))})" if t in tabs else f"Unranked ({len(unranked)})"
-              for t in tabCodes]
-    selectedTab = next((labels[tabCodes.index(e["tab"])] for e in entriesBySchool.get(selected, [])), labels[0])
-    for label, tab, container in zip(labels, tabCodes, st.tabs(labels, default=selectedTab, key=f"tabs-{selected}")):
+    for label, tab, container in zip(labels, tabCodes, st.tabs(labels, key=TABS_KEY, on_change="rerun")):
         with container:
             if tab == "Unranked":
                 found = findSchoolBox(tab, unranked)
@@ -575,6 +879,9 @@ def searchPage():
                     with st.container(border=True):
                         st.markdown(schoolHeader(s), unsafe_allow_html=True)
                         st.caption(schoolDetails(s))
+                        if s["bus"]:
+                            st.caption("  \n".join(s["bus"]))  # markdown line breaks
+                        st.caption(f"**Not ranked:** {' '.join(s['reasons'])}")
                 continue
             entries = [e for tier in tabs[tab] for e in tier]
             search, button = st.columns([5, 1], vertical_alignment="center")
