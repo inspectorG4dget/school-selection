@@ -280,13 +280,13 @@ def formatDelta(key, value, city):
     return f"{'🟢' if delta > 0 else '🔴' if delta < 0 else '⚪'} {text}"
 
 
-def schoolHeader(school, link=None):
-    """HTML title line: name, ⚠️ for partly served bands (hover lists the grades served), 🔗 to the Snapshot page."""
+def schoolHeader(school, link=None, year=None):
+    """HTML title line: name, ⚠️ for partly served bands (hover lists the grades served), 🔗 to the year's Snapshot page."""
     answer = f"<b>{html.escape(school['name'])}</b>"
     if school["partial"]:
         served = ", ".join(gradeLabel(g) for g in school["grades"].split(","))
         answer += f" <span title='Serves: {served}'>⚠️</span>"
-    return answer if link is None else f"{answer} <a href='{link}' target='_blank' title='Open Snapshot'>🔗</a>"
+    return answer if link is None else f"{answer} <a href='{link}' target='_blank' title='Open Snapshot ({year})'>🔗</a>"
 
 
 def schoolDetails(school):
@@ -314,7 +314,7 @@ def renderCard(entry, year):
                       persist_state = "session",  # kept while hidden, and read by the Compare page
                       )
         dbn = f"<span style='color:gray'>{row['dbn']}</span>"
-        title.markdown(f"{schoolHeader(school, link)} {dbn}{badges}", unsafe_allow_html=True)
+        title.markdown(f"{schoolHeader(school, link, year)} {dbn}{badges}", unsafe_allow_html=True)
         st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
         table = [{"Metric": m["label"],
                   "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
