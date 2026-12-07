@@ -1,4 +1,6 @@
-"""Spatial helpers on lat/lon shapely geometries: containment and neighbour detection."""
+"""Spatial helpers on lat/lon shapely geometries: containment, neighbour detection and distances."""
+import math
+
 import shapely
 import shapely.geometry
 
@@ -26,6 +28,11 @@ def neighbors(shapes, shape, toleranceMeters=10):
     """
     grown = shape.buffer(toleranceMeters / METERS_PER_DEGREE)
     return {int(i) for i in shapely.STRtree(shapes).query(grown, predicate="intersects")}
+
+
+def meters(lat1, lon1, lat2, lon2):
+    """Approximate distance in metres between two points (equirectangular, ample within a city)."""
+    return math.hypot(lat2 - lat1, (lon2 - lon1) * math.cos(math.radians(lat1))) * METERS_PER_DEGREE
 
 
 def districtOf(shapes, districtShapes, districtNumbers):

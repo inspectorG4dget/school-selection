@@ -16,6 +16,7 @@ import geometry
 import ranking
 import schoolSearch
 import snapshot
+import transit
 
 SCHOOL_TYPES = {"DOE": "DOE", "Charter": "Charter", "District 75": "D75", "Transfer": "Transfer",  # checkbox -> type code
                 "Pre-K Center": "PKC", "Community Early-Ed (NYCEEC)": "NYCEEC"}
@@ -29,11 +30,11 @@ TIER_RAMP = [[0, 104, 55], [102, 189, 99], [255, 255, 191], [253, 174, 97], [215
 TIER_COUNT = 7  # distinct tier colours; deeper tiers share the last
 UNRANKED_COLOR = [150, 150, 150]
 NO_SNAPSHOT_TYPES = {"PKC", "NYCEEC"}  # directory types that never get a School Quality Snapshot
-HOME_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>"  # black house, white outline
-            "<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5'"
-            " stroke-linejoin='round'/></svg>")
-HOME_ICON = {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(HOME_SVG)}",  # IconLayer icon for the searched address
-             "width": 64, "height": 64, "anchorY": 32}
+HOME_SHAPE = ("<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5'"  # black house,
+              " stroke-linejoin='round'/>")  # white outline
+STOP_OUTLINE = "fill='white' stroke='rgb(60,60,60)' stroke-width='2.5' stroke-linejoin='round'"  # apart from school dots
+STOP_SHAPES = {"subway": f"<path d='M12 3 22 20H2z' {STOP_OUTLINE}/>",  # triangle
+               "bus": f"<rect x='4' y='4' width='16' height='16' {STOP_OUTLINE}/>"}  # square
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -49,6 +50,9 @@ COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categoric
                   "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
 DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
 COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neighbour-tolerance slider's maximum)
+TRANSIT_LABELS = {"subway": "subway lines", "bus": "bus routes"}  # transit mode -> sidebar toggle wording
+STOP_SIZE = {"subway": 16, "bus": 11}  # icon pixels: stations stand out from bus stops
+ROUTE_WIDTH = {"subway": 7, "bus": 2}  # pixels: thin bus lines drawn over thick subway lines keep both visible
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
 LOCATE_CSS = """
 button { font: inherit; color: inherit; background: transparent; width: 100%; min-height: 2.5rem; white-space: nowrap;
@@ -95,6 +99,14 @@ def rampColor(anchors, t):
     return [round(a + (b - a) * f) for a, b in zip(anchors[i], anchors[i + 1])]
 
 
+def svgIcon(shape):
+    """IconLayer icon, anchored at its centre, from the markup of a shape drawn in a 24×24 box."""
+    svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>{shape}</svg>"
+    return {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(svg)}", "width": 64, "height": 64, "anchorY": 32}
+
+
+HOME_ICON = svgIcon(HOME_SHAPE)  # the searched address
+STOP_ICONS = {mode: svgIcon(shape) for mode, shape in STOP_SHAPES.items()}
 TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
                for n in range(1, TIER_COUNT + 1)]
 TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
@@ -130,6 +142,12 @@ def districtColors(shapes, numbers):
         taken = {answer.get(numbers[i]) for i in geometry.neighbors(shapes, shape, COLOR_TOLERANCE)}  # None: not coloured yet
         answer[n] = next(c for c in range(len(DISTRICT_COLORS)) if c not in taken)
     return {n: DISTRICT_COLORS[c] for n, c in answer.items()}
+
+
+@st.cache_resource(show_spinner="Loading MTA routes (the first time downloads and reads the MTA's schedules, up to a minute)…")
+def loadTransit(mode):
+    """Every route (with its shapely shape) and stop of one transit mode, built once per session."""
+    return transit.network(mode)
 
 
 @st.cache_data(show_spinner="Loading the school directory…")
@@ -524,6 +542,50 @@ def polygonLayer(features, fillColor=None, dashed=False):
                      )
 
 
+def transitLayers(modes, area, location, schools):
+    """
+    Map layers for the shown transit modes: the routes crossing the area (express buses only when they link home and a
+    school) and, around home and each school, the nearest stops of those routes.
+    :param modes: list of str. transit modes to show (keys of TRANSIT_LABELS); none gives no layers
+    :param area: shapely geometry. the searched district, plus its neighbours when they are shown
+    :param location: dict. the searched address (lat, lon)
+    :param schools: list of dict. directory records of the schools on the map (lat, lon)
+    :return: list of pdk.Layer
+    """
+    if not modes:
+        return []
+    networks = [loadTransit(m) for m in modes]
+    stops = {i: s for n in networks for i, s in n["stops"].items()}
+    homeAndSchools = [(location["lat"], location["lon"])] + [(s["lat"], s["lon"]) for s in schools]
+    routes = transit.shownRoutes({i: r for n in networks for i, r in n["routes"].items()}, stops, area, homeAndSchools[0],
+                                 homeAndSchools[1:])
+    paths = [{"path": p, "color": r["color"], "width": ROUTE_WIDTH[r["mode"]]}
+             for r in sorted(routes.values(), key=lambda r: r["mode"] == "bus") for p in r["paths"]]  # buses over subway
+    markers = [{**stops[i], "icon": STOP_ICONS[stops[i]["mode"]], "size": STOP_SIZE[stops[i]["mode"]],
+                "body": "\n".join([f"{'Subway station' if stops[i]['mode'] == 'subway' else 'Bus stop'}:"]  # one line per route
+                                  + [f"{routes[r]['name']} · {routes[r]['longName']}" for r in served])}
+               for i, served in transit.nearestStops(routes, stops, homeAndSchools).items()]
+    return [pdk.Layer("PathLayer",
+                      paths,
+                      id = "routes",
+                      get_path = "path",
+                      get_color = "color",
+                      get_width = "width",
+                      width_units = "'pixels'",  # quoted: pydeck turns bare strings into data accessors
+                      cap_rounded = True,
+                      joint_rounded = True,  # not pickable: the stops' tooltips name the routes
+                      ),
+            pdk.Layer("IconLayer",  # subway stations as triangles, bus stops as squares
+                      markers,
+                      id = "stops",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = "size",
+                      pickable = True,
+                      ),
+            ]
+
+
 def refreshButton():
     """Sidebar button that clears the local cache so everything is re-downloaded on demand; drawn last in the sidebar."""
     if not st.sidebar.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
@@ -572,6 +634,9 @@ def searchPage():
                                       key = "tolerance",
                                       persist_state = "session",
                                       )
+        with st.expander("Public transit", expanded=True):
+            modes = [m for m, label in TRANSIT_LABELS.items()
+                     if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
@@ -648,6 +713,7 @@ def searchPage():
                                    LEVEL_COLORS[level],
                                    dashed = True,
                                    )]
+    mapLayers += transitLayers(modes, area["union"], location, schools)
     points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
                "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
                          if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),

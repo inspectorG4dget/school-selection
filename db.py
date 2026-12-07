@@ -41,13 +41,14 @@ def clear():
     execute("DELETE FROM cache")
 
 
-def cachedGet(key, url, params=None, text=False):
+def cachedGet(key, url, params=None, text=False, parse=None):
     """
     Return the response for url from the cache, fetching and caching it on a miss.
     :param key: str. cache key, unique per logical request
     :param url: str. URL to GET
     :param params: dict or None. query-string parameters
     :param text: bool. True to cache the body as text, False to parse it as JSON
+    :param parse: function or None. turns the raw body (bytes) into the JSON-serialisable value to cache, overriding text
     :return: str, dict or list, or None when the server answers 404
     """
     answer = get(key)
@@ -57,6 +58,6 @@ def cachedGet(key, url, params=None, text=False):
     if response.status_code == 404:
         return None  # not cached, so a later publication is picked up
     response.raise_for_status()
-    answer = response.text if text else response.json()
+    answer = parse(response.content) if parse is not None else response.text if text else response.json()
     put(key, answer)
     return answer

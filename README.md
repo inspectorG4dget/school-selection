@@ -10,7 +10,9 @@ Enter an address and the app:
 1. draws your school district, your school zone(s) and (optionally) the neighbouring districts and zones on a map;
 2. lists every school of the selected types and grades located in that area;
 3. fetches each school's [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) and uses **non-dominated
-   (Pareto) sorting** to group the schools into tiers, best first.
+   (Pareto) sorting** to group the schools into tiers, best first;
+4. optionally overlays the subway lines and bus routes crossing the searched area, with the nearest stops to your home
+   and to each school.
 
 ## Quick start
 
@@ -64,6 +66,7 @@ The running version is in the image label `org.opencontainers.image.version` and
 | Grades | EL (EarlyLearn, infant–toddler), 3K, Pre-K, K, 1–5, 6–8, 9–12, SE (special-education seats). A school matches if it serves *any* selected grade |
 | Include neighbouring districts | Off by default. On: districts sharing an edge or vertex with yours are added to the map and the search area |
 | Neighbour tolerance | How far apart (metres) two boundaries may be and still "touch"; absorbs slivers between independently drawn polygons |
+| Public transit | Show subway lines and/or bus routes (both off by default). Only routes crossing your district (and the neighbouring districts, when included) are drawn; express buses only when they stop within a 15-minute walk (1200 m) of both your home and a school on the map. The 2 nearest subway stations and 2 nearest bus stops of those routes are marked around your home and each school. The first time each is switched on, the MTA's schedule files are downloaded and read (up to a minute) |
 | Headline metrics | Which metrics the map tooltip lists |
 | Zone layers | Show/hide the elementary, middle and high-school zone layers |
 | Refresh data | Clears the local cache so everything is re-downloaded on demand |
@@ -106,6 +109,7 @@ With many metrics most schools are non-dominated, so Tier 1 can be large.
 |---|---|
 | [schoolsearch.schools.nyc](https://schoolsearch.schools.nyc/) (`ws.schools.nyc/schooldata`, `maps.schools.nyc` ArcGIS services) | School directory; district, elementary, middle and high-school zone polygons |
 | [NYC GeoSearch](https://geosearch.planninglabs.nyc/) | Address autocomplete and geocoding of your address and every school's address |
+| [MTA GTFS static feeds](https://new.mta.info/developers) (`rrgtfsfeeds.s3.amazonaws.com`) | Subway and bus route paths, official route colours and stops |
 | [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) (`/api/v1/data/school/app/snapshot`) | Report index, metric layout and per-school values; the latest released year is detected automatically |
 
 Private schools are not included.
@@ -119,6 +123,7 @@ geocode.py        NYC GeoSearch geocoding and autocomplete
 geometry.py       Containment, neighbour detection and zone-to-district assignment (shapely)
 snapshot.py       Snapshot index, metric definitions from the layout metadata, value parsing
 ranking.py        Non-dominated sorting, median imputation, city-average badge, per-tab ranking
+transit.py        MTA subway and bus routes and stops from the GTFS feeds; route filtering and nearest stops
 db.py             SQLite fetch cache (DataFiles/schools.db)
 tests/            pytest suite
 DataFiles/        Local cache (git-ignored; a named volume in Docker)
@@ -130,7 +135,7 @@ compose.yaml      One-command run with the school-data volume
 ## Tests
 
 ```bash
-.venv/bin/pytest            # unit tests (offline)
+.venv/bin/pytest            # unit tests (offline once DataFiles/testData/ holds the MTA sample, fetched on first run)
 .venv/bin/pytest -m live    # end-to-end smoke tests against the real NYC services
 ```
 
