@@ -28,6 +28,7 @@ LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": 
 TIER_RAMP = [[0, 104, 55], [102, 189, 99], [255, 255, 191], [253, 174, 97], [215, 48, 39]]  # best -> worst, evenly spaced
 TIER_COUNT = 7  # distinct tier colours; deeper tiers share the last
 UNRANKED_COLOR = [150, 150, 150]
+NO_SNAPSHOT_TYPES = {"PKC", "NYCEEC"}  # directory types that never get a School Quality Snapshot
 HOME_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 24 24'>"  # black house, white outline
             "<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='white' stroke-width='1.5'"
             " stroke-linejoin='round'/></svg>")
@@ -103,11 +104,15 @@ def loadDirectory():
 
 @st.cache_data(show_spinner=False)
 def loadSnapshotMeta(year):
-    """Return the Snapshot index grouped by location code (e.g. K289 -> its rows) and the metric definitions per layout."""
+    """
+    Return the Snapshot index grouped by location code (e.g. K289 -> its rows), the metric definitions per layout, and the
+    location codes in next year's index (published ahead of its embargoed reports, so it names schools whose first report is due).
+    """
     index = {}
     for row in snapshot.schoolIndex(year):
         index.setdefault(row["dbn"][2:], []).append(row)
-    return index, snapshot.metricDefinitions(year)
+    upcoming = snapshot.schoolIndex(year + 1)  # None until next year's index is published
+    return index, snapshot.metricDefinitions(year), {r["dbn"][2:] for r in upcoming} if upcoming is not None else set()
 
 
 def hasSchool(feature):
@@ -199,23 +204,57 @@ def rankSchools(schools, year, bucket=0, byHeading=False):
     Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
     :param bucket: float. bucket width on the 0-1 scale (see ranking.rankVectors); 0 ranks on exact values
     :param byHeading: bool. True ranks on each heading's average instead of every metric separately
-    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts)
+    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts with "reasons" (list of str) added)
     """
-    index, definitions = loadSnapshotMeta(year)
+    index, definitions, upcoming = loadSnapshotMeta(year)
     reports = [(s, row) for s in schools for row in index.get(s["locationCode"], [])]
     datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]), reports)
-    entries, reported = {}, set()
+    entries = {}
+    reasons = {s["locationCode"]: [noSnapshotReason(s, year, upcoming)] for s in schools if s["locationCode"] not in index}
     for (s, row), data in zip(reports, datas):
-        for tab in snapshot.TABS.get(row["school_type"], []) if data else []:
+        if not data:
+            reasons.setdefault(s["locationCode"], []).append(f"Its {year} Snapshot is listed but the report couldn't be loaded.")
+            continue
+        if row["school_type"] not in snapshot.TABS:
+            reasons.setdefault(s["locationCode"], []).append(f"This school type ({row['school_type']}) "
+                                                             "isn't covered by any ranking.")
+            continue
+        for tab in snapshot.TABS[row["school_type"]]:
             entries.setdefault(tab, []).append({"school": s, "row": row, "data": data, "tab": tab})
-            reported.add(s["locationCode"])
-    tabs, unranked = {}, {s["locationCode"]: s for s in schools if s["locationCode"] not in reported}
+    tabs = {}
     for tab in snapshot.TAB_NAMES:
         tiers, rest = ranking.rankTab(entries.get(tab, []), definitions[tab], bucket=bucket, byHeading=byHeading)
-        unranked.update({e["school"]["locationCode"]: e["school"] for e in rest})
+        for e in rest:
+            reasons.setdefault(e["school"]["locationCode"], []).append(noComparisonReason(e))
         tabs.update({tab: tiers} if tiers else {})
     ranked = {e["school"]["locationCode"] for tiers in tabs.values() for tier in tiers for e in tier}
-    return tabs, [s for code, s in unranked.items() if code not in ranked]  # a K-8 unranked in one tab may rank in another
+    return tabs, [{**s, "reasons": list(dict.fromkeys(reasons[s["locationCode"]]))}  # dict.fromkeys: drop repeats, keep order
+                  for s in schools
+                  if s["locationCode"] in reasons and s["locationCode"] not in ranked]  # a K-8 may rank in one tab only
+
+
+def noSnapshotReason(school, year, upcoming):
+    """
+    Why a school has no Snapshot report at all: its type is never covered, it is new with its first report still
+    embargoed, or (when the data can't tell) it may have opened after the latest report.
+    :param school: dict. directory record
+    :param year: int. the Snapshot year being ranked
+    :param upcoming: set of str. location codes in next year's Snapshot index
+    :return: str. one sentence for the Unranked tab
+    """
+    if school["type"] in NO_SNAPSHOT_TYPES:
+        return "Pre-K centres and NYCEEC sites aren't covered by School Quality Snapshots."
+    if school["locationCode"] in upcoming:
+        return f"New school: its first Snapshot ({year + 1}) hasn't been released yet."
+    return f"No School Quality Snapshot published for {year}. The school may have opened after that report."
+
+
+def noComparisonReason(entry):
+    """Why a school with a Snapshot report can't be ranked in the entry's tab: no metric has both a value and a city average."""
+    tab, published = snapshot.TAB_NAMES[entry["tab"]], sum(v is not None for v in entry["values"].values())
+    return (f"{tab}: every metric is suppressed or missing, so it can't be compared with the city average." if not published
+            else f"{tab}: {published} of {len(entry['values'])} metrics published, "
+                 "but none of them has a city average to compare against.")
 
 
 def shortLabel(key, label):
@@ -346,7 +385,7 @@ def comparePage():
     the schools ticked on the search page) and the same charts as the Compare dialog, on the schools' own values only.
     """
     year = snapshot.latestYear()
-    index, definitions = loadSnapshotMeta(year)
+    index, definitions, _upcoming = loadSnapshotMeta(year)
     reports = {}  # tab -> dbn -> Snapshot index row
     for row in (row for rows in index.values() for row in rows):
         for tab in snapshot.TABS.get(row["school_type"], []):
@@ -598,6 +637,7 @@ def searchPage():
                     with st.container(border=True):
                         st.markdown(schoolHeader(s), unsafe_allow_html=True)
                         st.caption(schoolDetails(s))
+                        st.caption(f"**Not ranked:** {' '.join(s['reasons'])}")
                 continue
             entries = [e for tier in tabs[tab] for e in tier]
             search, button = st.columns([5, 1], vertical_alignment="center")
