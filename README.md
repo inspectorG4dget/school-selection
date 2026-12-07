@@ -168,7 +168,8 @@ compose.yaml      One-command run with the school-data volume
 
 GitHub Actions (`.github/workflows/tests.yaml`) runs both suites as separate checks when a PR is opened or reopened, on
 every new commit to an open PR, and again on each merge to `main`. Results appear as PR checks, in each run's summary,
-and in the badge above.
+and in the badge above. A third check, **Lint (flake8)**, runs `.venv/bin/flake8` (settings in `.flake8`) on PRs only:
+when one is opened or reopened and on every new commit, but not on merges to `main`. Run it locally the same way.
 
 The same workflow builds the Docker image for `amd64` and `arm64`, starts the `amd64` image and checks that it becomes
 healthy and that its cache persists across containers. On `main`, once every check passes, the `release` job publishes

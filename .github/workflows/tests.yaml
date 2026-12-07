@@ -14,6 +14,32 @@ concurrency:  # a newer commit on a PR cancels the superseded run; runs on main 
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:  # PRs only (opened, reopened, new commits); not on merges to main, and `release` doesn't wait on it
+    name: Lint (flake8)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        run: pipx install poetry==2.5.2
+      - name: Install lint tools (dev group only, hash-pinned lockfile)
+        run: poetry install --only dev --no-root --no-interaction  # flake8 and its plugins; the app's packages aren't needed
+      - name: Run flake8  # settings in .flake8
+        run: .venv/bin/flake8 2>&1 | tee flake8.log
+      - name: Report lint status
+        if: always()
+        run: |
+          {
+            echo "### Lint (flake8)"
+            echo '```'
+            if [ -s flake8.log ]; then tail -n 60 flake8.log; else echo "No findings"; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   test:
     name: ${{ matrix.suite.name }}
     runs-on: ubuntu-latest
