@@ -303,6 +303,9 @@ def locateSchool(school):
 def candidates(area, types, bands):
     """
     Schools of the selected types serving any selected grade, located inside the address's district or a neighbour.
+    :param area: dict. from findArea (its union shape bounds the search)
+    :param types: set of str. selected school type codes (see SCHOOL_TYPES)
+    :param bands: list of str. selected grade bands (keys of GRADE_BANDS)
     :return: list of dict. directory records with lat, lon, gradeSet and partial (bands only partly served) added
     """
     codes = {c for b in bands for c in GRADE_BANDS[b]}
@@ -318,6 +321,8 @@ def candidates(area, types, bands):
 def rankSchools(schools, year, bucket=0, byHeading=False):
     """
     Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
+    :param schools: list of dict. candidate directory records (from candidates)
+    :param year: int. Snapshot year
     :param bucket: float. bucket width on the 0-1 scale (see ranking.rankVectors); 0 ranks on exact values
     :param byHeading: bool. True ranks on each heading's average instead of every metric separately
     :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts with "reasons" (list of str) added)
@@ -729,7 +734,8 @@ def searchPage():
 
         zoneSlot = st.container()  # placeholder: the zone checkboxes need the area, which is only known after the search
         with st.container(border=True):
-            includeNeighbors = st.toggle("Include neighbouring districts", value=False,
+            includeNeighbors = st.toggle("Include neighbouring districts",
+                                         value = False,
                                          key = "includeNeighbors",
                                          persist_state = "session",
                                          )
@@ -750,7 +756,8 @@ def searchPage():
                                key = "bucket",
                                persist_state = "session",
                                )
-            byHeading = st.toggle("Average scores within a heading", value=False,
+            byHeading = st.toggle("Average scores within a heading",
+                                  value = False,
                                   help = "Rank on each Snapshot heading's average (e.g. Math, Attendance), not every metric",
                                   key = "byHeading",
                                   persist_state = "session",
@@ -848,7 +855,7 @@ def searchPage():
                             get_size = 28,
                             ),
                   ]
-    deck = pdk.Deck(layers=mapLayers,
+    deck = pdk.Deck(layers = mapLayers,
                     initial_view_state = pdk.ViewState(latitude=location["lat"], longitude=location["lon"], zoom=12),
                     tooltip = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}},
                     )

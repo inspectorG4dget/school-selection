@@ -22,6 +22,7 @@ def query(dataset, key, process, params):
     :param key: str. cache key, unique per query
     :param process: function. turns the list of row dicts into the JSON-serialisable value to cache
     :param params: dict. SoQL parameters ($select, $where, ...)
+    :return: whatever process returns for the rows
     """
     return db.cachedGet(f"opt:{key}", f"{SODA}{dataset}.json",
                         params = {"$limit": LIMIT, **params},

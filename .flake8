@@ -1,0 +1,13 @@
+[flake8]
+# Project rules (CLAUDE.md): 130-character lines and camelCase names
+max-line-length = 130
+exclude = .venv,DataFiles,.git,__pycache__,.pytest_cache
+# N802/N803/N806/N815/N816 (pep8-naming): camelCase functions, arguments and variables are this project's convention
+# E251: replaced by flake8-multiline-equals (MNA002 single-line calls: no spaces around =; MNA001 multiline: spaces)
+# E202: the mandated f"{var = }" debug f-strings put a space before the closing brace
+extend-ignore = N802,N803,N806,N815,N816,E251,E202
+# pydoclint: Sphinx-style ":param x: type. text" docstrings; signatures carry no type hints (types live in the text)
+style = sphinx
+arg-type-hints-in-signature = False
+arg-type-hints-in-docstring = False
+check-return-types = False
