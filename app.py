@@ -1,19 +1,23 @@
 """Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
 import concurrent.futures
 import html
+import logging
 import math
 import urllib.parse
 
 import pydeck as pdk
+import requests
 import shapely
 import shapely.geometry
 import streamlit as st
 import streamlit_searchbox
 
 import db
+import eligibility
 import geocode
 import geometry
 import ranking
+import schoolBus
 import schoolSearch
 import snapshot
 import transit
@@ -53,6 +57,7 @@ COLOR_TOLERANCE = 100  # m; districts this close get different colours (the neig
 TRANSIT_LABELS = {"subway": "subway lines", "bus": "bus routes"}  # transit mode -> sidebar toggle wording
 STOP_SIZE = {"subway": 16, "bus": 11}  # icon pixels: stations stand out from bus stops
 ROUTE_WIDTH = {"subway": 7, "bus": 2}  # pixels: thin bus lines drawn over thick subway lines keep both visible
+METERS_PER_MILE = 1609.344
 WORKERS = 4  # parallel HTTP requests on a cache miss; modest to stay polite to the city's servers
 LOCATE_CSS = """
 button { font: inherit; color: inherit; background: transparent; width: 100%; min-height: 2.5rem; white-space: nowrap;
@@ -148,6 +153,58 @@ def districtColors(shapes, numbers):
 def loadTransit(mode):
     """Every route (with its shapely shape) and stop of one transit mode, built once per session."""
     return transit.network(mode)
+
+
+@st.cache_resource(ttl="1d", show_spinner="Loading school bus data (the first time takes about a minute)…")
+def loadSchoolBus():
+    """
+    School-bus data, reloaded daily: eligibility rules (the city's table, re-parsed by Claude when it changes) and, for
+    the newest school year, stop-to-school schools, their routes and their logged delays (OPT open data).
+    :return: dict with rules (list or None) and, unless the OPT data couldn't be read, year, stopToSchool, routes, delays
+    """
+    answer = {"rules": eligibility.refresh()}
+    try:
+        year = schoolBus.latestYear()
+        answer |= {"year": year, "stopToSchool": schoolBus.stopToSchool(year), "routes": schoolBus.routes(year),
+                   "delays": schoolBus.delays(year)}
+    except requests.RequestException as e:  # route and delay lines stay hidden until the next daily reload
+        logging.warning(f"School bus data not loaded: {e = }")
+    return answer
+
+
+def busLines(school, codes, bus, home):
+    """
+    Text lines on a school's yellow-bus service: its stop-to-school routes and logged delays (OPT data), and the
+    estimated eligibility of each selected grade it serves, at the straight-line distance from home.
+    :param school: dict. directory record with district, locationCode, gradeSet, lat and lon
+    :param codes: set of str. grade codes of the selected bands
+    :param bus: dict. from loadSchoolBus
+    :param home: (float, float). the address's (lat, lon)
+    :return: list of str
+    """
+    answer = []
+    code = schoolBus.optCode(school)
+    if "year" in bus and code not in bus["stopToSchool"]:
+        answer.append(f"🚌 No stop-to-school yellow bus listed ({bus['year']})")
+    elif "year" in bus:
+        routes = bus["routes"].get(code, [])
+        answer += [(f"🚌 {len(routes)} yellow bus route{'s' if len(routes) != 1 else ''} ({bus['year']}): {', '.join(routes)}"
+                    if routes else f"🚌 Yellow bus service ({bus['year']}): route numbers not published"),
+                   f"⏱️ {bus['delays'].get(code, 0)} general-ed bus delays or breakdowns logged ({bus['year']})"]
+    if bus["rules"] is None:
+        return answer  # no eligibility table was ever parsed
+    miles = geometry.meters(*home, school["lat"], school["lon"]) / METERS_PER_MILE
+    runs = []  # [first grade, last grade, service] over consecutive grades sharing a service
+    for grade in sorted(0 if c == "0K" else int(c) for c in codes & school["gradeSet"] if c == "0K" or c.isdigit()):
+        service = eligibility.service(bus["rules"], grade, miles)
+        if runs and runs[-1][1] == grade - 1 and runs[-1][2] == service:
+            runs[-1][1] = grade
+            continue
+        runs.append([grade, grade, service])
+    runs = [(first, last, service) for first, last, service in runs if service is not None]
+    answer += [f"Bus eligibility at {miles:.2f} mi (straight line, estimated):"] if runs else []
+    return answer + [f"{'K' if first == 0 else first}{f'–{last}' if last != first else ''}: {eligibility.SERVICES[service]}"
+                     for first, last, service in runs]
 
 
 @st.cache_data(show_spinner="Loading the school directory…")
@@ -370,6 +427,8 @@ def renderCard(entry, year):
         dbn = f"<span style='color:gray'>{row['dbn']}</span>"
         title.markdown(f"{schoolHeader(school, link, year)} {dbn}{badges}", unsafe_allow_html=True)
         st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
+        if school["bus"]:
+            st.caption("  \n".join(school["bus"]))  # markdown line breaks
         table = [{"Metric": m["label"],
                   "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
                           else formatValue(m["key"], entry["values"][m["key"]])),
@@ -491,6 +550,7 @@ def tooltipFields(school, entries, headline):
     lines = [schoolDetails(school)]
     if school["partial"]:
         lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
+    lines += school["bus"]
     for e in entries:
         lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
         lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
@@ -677,6 +737,9 @@ def searchPage():
     year = snapshot.latestYear()
     with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
         schools = candidates(area, types, bands)
+        bus, codes = loadSchoolBus(), {c for b in bands for c in GRADE_BANDS[b]}
+        for s in schools:
+            s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"]))  # shown on the cards and the map
         tabs, unranked = rankSchools(schools, year, bucket / 100, byHeading)
     for tab, tiers in tabs.items():
         for n, tier in enumerate(tiers, 1):
@@ -765,6 +828,8 @@ def searchPage():
                     with st.container(border=True):
                         st.markdown(schoolHeader(s), unsafe_allow_html=True)
                         st.caption(schoolDetails(s))
+                        if s["bus"]:
+                            st.caption("  \n".join(s["bus"]))  # markdown line breaks
                         st.caption(f"**Not ranked:** {' '.join(s['reasons'])}")
                 continue
             entries = [e for tier in tabs[tab] for e in tier]

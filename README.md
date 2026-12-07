@@ -12,7 +12,9 @@ Enter an address and the app:
 3. fetches each school's [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) and uses **non-dominated
    (Pareto) sorting** to group the schools into tiers, best first;
 4. optionally overlays the subway lines and bus routes crossing the searched area, with the nearest stops to your home
-   and to each school.
+   and to each school;
+5. shows each school's yellow school bus service: its stop-to-school route numbers, how many general-education bus
+   delays and breakdowns were logged, and whether the selected grades are likely eligible for a bus or an OMNY card.
 
 ## Quick start
 
@@ -23,20 +25,29 @@ poetry install                      # creates .venv/ in the project and installs
 .venv/bin/streamlit run app.py
 ```
 
-No API keys are needed. The first search in a new area takes about a minute while school locations and Snapshots are
-downloaded; after that everything comes from the local cache in `DataFiles/schools.db`.
+The first search in a new area takes about a minute while school locations and Snapshots are downloaded; after that
+everything comes from the local cache in `DataFiles/schools.db`.
+
+**Claude credentials (optional).** The bus-eligibility rules are read from a table on the
+[NYC Public Schools eligibility page](https://www.schools.nyc.gov/school-life/transportation/bus-eligibility) and turned
+into machine-readable rules by Claude (`claude-opus-5-5`). The page is re-read when the server starts and once a day;
+Claude is called only when the table's text has changed, and every version is kept in the `eligibility` table of
+`DataFiles/schools.db`. Give the app credentials with `ant auth login` (Anthropic CLI) or by setting `ANTHROPIC_API_KEY`.
+Without them, or if the call fails, the app keeps using the last parsed table, and hides eligibility if there is none.
+Everything else needs no key.
 
 ## Docker
 
 ```bash
 docker compose up --build           # builds from the working tree, serves http://localhost:8501
+                                    # passes ANTHROPIC_API_KEY through from your shell, if set
 ```
 
 or, without Compose:
 
 ```bash
 docker build -t school-selection .
-docker run -p 8501:8501 -v school-data:/app/DataFiles school-selection
+docker run -p 8501:8501 -v school-data:/app/DataFiles -e ANTHROPIC_API_KEY school-selection
 ```
 
 The cache lives in the named volume `school-data` (shared by both commands), so it survives `docker compose down`,
@@ -86,6 +97,17 @@ a type-ahead box to find a school in the tab, and an **Unranked** tab for school
 served), a 🔗 link to the Snapshot page, type, grades and address, the share of metrics above the city average, and a
 scrollable table of every metric: raw value and difference from the city average (🟢 better, 🔴 worse).
 
+**School bus** lines appear on every card and in the map tooltip, for the newest school year in the city's data:
+
+- 🚌 the school's stop-to-school (general-education) yellow bus routes, or that none is listed. Special-education
+  door-to-door routes are left out. Route paths and stops are not published, so routes are not drawn on the map;
+- ⏱️ how many delays and breakdowns were logged on general-education morning and afternoon runs serving the school;
+- the estimated bus eligibility of each selected grade the school serves (the grade filter stands in for your child's
+  grade): *Not eligible*, *OMNY card only*, or *School bus or OMNY card*. Grades with the same result are grouped
+  (e.g. `K–2`, `3–5`). The city uses walking distance; the app uses the straight-line distance from your address, so
+  near a boundary (0.5, 1 or 1.5 miles) the real answer may differ. Special circumstances (medical, housing, safety)
+  are not considered.
+
 **Compare.** Tick the checkbox on up to 8 cards in a tab and press **Compare** for grouped bar charts of every metric;
 ⚠️ marks imputed values.
 
@@ -110,6 +132,8 @@ With many metrics most schools are non-dominated, so Tier 1 can be large.
 | [schoolsearch.schools.nyc](https://schoolsearch.schools.nyc/) (`ws.schools.nyc/schooldata`, `maps.schools.nyc` ArcGIS services) | School directory; district, elementary, middle and high-school zone polygons |
 | [NYC GeoSearch](https://geosearch.planninglabs.nyc/) | Address autocomplete and geocoding of your address and every school's address |
 | [MTA GTFS static feeds](https://new.mta.info/developers) (`rrgtfsfeeds.s3.amazonaws.com`) | Subway and bus route paths, official route colours and stops |
+| [NYC Open Data](https://data.cityofnewyork.us/) — Office of Pupil Transportation: Transportation Sites (`hg3c-2jsy`), Routes by Transportation Sites (`fgqh-vfzz`), Routes (`8yac-vygm`), Bus Breakdown and Delays (`ez4e-fazm`) | Which schools get stop-to-school yellow buses, their route numbers and service types, and logged delays |
+| [Transportation eligibility](https://www.schools.nyc.gov/school-life/transportation/bus-eligibility) (NYC Public Schools), parsed by Claude | Grade × distance eligibility rules |
 | [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) (`/api/v1/data/school/app/snapshot`) | Report index, metric layout and per-school values; the latest released year is detected automatically |
 
 Private schools are not included.
@@ -123,6 +147,8 @@ geocode.py        NYC GeoSearch geocoding and autocomplete
 geometry.py       Containment, neighbour detection and zone-to-district assignment (shapely)
 snapshot.py       Snapshot index, metric definitions from the layout metadata, value parsing
 ranking.py        Non-dominated sorting, median imputation, city-average badge, per-tab ranking
+schoolBus.py      Yellow-bus data from NYC Open Data (OPT): stop-to-school schools, their routes, logged delays
+eligibility.py    Bus-eligibility table: fetched, parsed by Claude when it changes, stored; grade/distance lookup
 transit.py        MTA subway and bus routes and stops from the GTFS feeds; route filtering and nearest stops
 db.py             SQLite fetch cache (DataFiles/schools.db)
 tests/            pytest suite
@@ -135,7 +161,8 @@ compose.yaml      One-command run with the school-data volume
 ## Tests
 
 ```bash
-.venv/bin/pytest            # unit tests (offline once DataFiles/testData/ holds the MTA sample, fetched on first run)
+.venv/bin/pytest            # unit tests (offline once DataFiles/testData/ holds the MTA, OPT and eligibility-page samples,
+                            # fetched on first run); Claude is never called
 .venv/bin/pytest -m live    # end-to-end smoke tests against the real NYC services
 ```
 
