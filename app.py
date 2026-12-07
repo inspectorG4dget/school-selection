@@ -49,6 +49,11 @@ HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
 SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
 NYC_VIEW = pdk.ViewState(latitude=40.73, longitude=-73.84, zoom=11.4)  # all five boroughs
 TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
+TABS_KEY = "schoolTabs"  # session key of the selected tab's label
+SCHOOL_KINDS = {"ES": "elementary schools", "MS": "middle schools", "HS": "high schools",  # tab -> its schools, in tooltips
+                "HST": "transfer high schools", "EC": "early childhood schools", "D75": "District 75 schools",
+                "Unranked": "unranked schools"}
+TOOLTIP_RULE = "─" * 40  # separates the schools sharing one map point (values are escaped, so no <hr>)
 TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
 COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
                   "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
@@ -559,6 +564,33 @@ def tooltipFields(school, entries, headline):
     return {"name": f"{school['name']}{' ⚠️' if school['partial'] else ''}", "body": "\n".join(lines)}
 
 
+def bestTier(school, entriesBySchool):
+    """The school's best tier across its tabs, or None if it is unranked."""
+    return min((e["tier"] for e in entriesBySchool.get(school["locationCode"], [])), default=None)
+
+
+def mapPoint(schools, entriesBySchool, headline, kind):
+    """
+    One map point for the schools at one location: coloured by the best tier among them, selecting that school when
+    clicked, and with a tooltip listing every school there, best first, separated by rules.
+    :param schools: list of dict. directory records sharing lat and lon
+    :param entriesBySchool: dict. location code -> the school's ranked entries (in the selected tab only)
+    :param headline: set of str. metric keys to list in the tooltip
+    :param kind: str. what the schools are, plural (e.g. "elementary schools"), for the tooltip title of a shared point
+    :return: dict. the point's code, lat, lon, color, name and body
+    """
+    tiers = {s["locationCode"]: bestTier(s, entriesBySchool) for s in schools}
+    schools = sorted(schools, key=lambda s: tiers[s["locationCode"]] if tiers[s["locationCode"]] is not None else math.inf)
+    tier = tiers[schools[0]["locationCode"]]
+    fields = [tooltipFields(s, entriesBySchool.get(s["locationCode"], []), headline) for s in schools]
+    answer = {"code": schools[0]["locationCode"], "lat": schools[0]["lat"], "lon": schools[0]["lon"], **fields[0],
+              "color": TIER_COLORS[min(tier, len(TIER_COLORS)) - 1] if tier is not None else UNRANKED_COLOR}
+    if len(fields) == 1:
+        return answer
+    return answer | {"name": f"{len(fields)} {kind} at this address",
+                     "body": f"\n{TOOLTIP_RULE}\n".join(f"{f['name']}\n{f['body']}" for f in fields)}
+
+
 def mapFeature(feature, district, level=None):
     """
     Copy of a polygon feature carrying the map tooltip's name/body fields and its district's border colour
@@ -644,6 +676,20 @@ def transitLayers(modes, area, location, schools):
                       pickable = True,
                       ),
             ]
+
+
+def activeTabLabel(labels):
+    """
+    The label of the selected school tab, which decides the schools on the map. The tab labels carry counts that change
+    with the filters, so the stored selection is matched by tab name and stored back with the current count.
+    :param labels: list of str. this run's tab labels, e.g. "Elementary (12)"
+    :return: str. the selected label; the first one when no tab was selected yet
+    """
+    stored = st.session_state.get(TABS_KEY)
+    name = stored.rsplit(" (", 1)[0] if stored is not None else None
+    answer = next((label for label in labels if label.rsplit(" (", 1)[0] == name), labels[0])
+    st.session_state[TABS_KEY] = answer  # set before the tabs are drawn, so they open on it
+    return answer
 
 
 def refreshButton():
@@ -745,10 +791,6 @@ def searchPage():
         for n, tier in enumerate(tiers, 1):
             for e in tier:
                 e["tier"] = n
-    entriesBySchool = {}
-    for tiers in tabs.values():
-        for e in (e for tier in tiers for e in tier):
-            entriesBySchool.setdefault(e["school"]["locationCode"], []).append(e)
 
     definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
     with headlineSlot:
@@ -776,12 +818,17 @@ def searchPage():
                                    LEVEL_COLORS[level],
                                    dashed = True,
                                    )]
-    mapLayers += transitLayers(modes, area["union"], location, schools)
-    points = [{"code": s["locationCode"], "lat": s["lat"], "lon": s["lon"],
-               "color": (TIER_COLORS[min(min(e["tier"] for e in entriesBySchool[s["locationCode"]]), len(TIER_COLORS)) - 1]
-                         if s["locationCode"] in entriesBySchool else UNRANKED_COLOR),
-               **tooltipFields(s, entriesBySchool.get(s["locationCode"], []), set(headline)),
-               } for s in schools]
+    tabCodes = list(tabs) + (["Unranked"] if unranked else [])
+    labels = [f"{snapshot.TAB_NAMES[t]} ({sum(map(len, tabs[t]))})" if t in tabs else f"Unranked ({len(unranked)})"
+              for t in tabCodes]
+    active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
+    shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
+    tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
+    mapLayers += transitLayers(modes, area["union"], location, shown)
+    byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
+    for s in shown:
+        byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
+    points = [mapPoint(group, tabEntries, set(headline), SCHOOL_KINDS[active]) for group in byPlace.values()]
     mapLayers += [pdk.Layer("ScatterplotLayer",
                             points,
                             id = "schools",
@@ -810,17 +857,14 @@ def searchPage():
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
     st.caption(TIER_LEGEND, unsafe_allow_html=True)
-    st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools · "
+    st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools "
+               f"({len(shown)} on the map, from the selected tab) · "
                f"Snapshot {year}")
 
-    tabCodes = list(tabs) + (["Unranked"] if unranked else [])
     if not tabCodes:
         st.info("No schools match these filters.")
         st.stop()
-    labels = [f"{snapshot.TAB_NAMES[t]} ({sum(map(len, tabs[t]))})" if t in tabs else f"Unranked ({len(unranked)})"
-              for t in tabCodes]
-    selectedTab = next((labels[tabCodes.index(e["tab"])] for e in entriesBySchool.get(selected, [])), labels[0])
-    for label, tab, container in zip(labels, tabCodes, st.tabs(labels, default=selectedTab, key=f"tabs-{selected}")):
+    for label, tab, container in zip(labels, tabCodes, st.tabs(labels, key=TABS_KEY, on_change="rerun")):
         with container:
             if tab == "Unranked":
                 found = findSchoolBox(tab, unranked)
