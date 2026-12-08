@@ -69,3 +69,18 @@ def cachedGet(key, url, params=None, text=False, parse=None):
     answer = parse(response.content) if parse is not None else response.text if text else response.json()
     put(key, answer)
     return answer
+
+
+def dailyGet(prefix, today, url, params=None, parse=None):
+    """
+    cachedGet for data the source keeps updating: cached under a key for today, deleting the copies of earlier days.
+    :param prefix: str. cache key prefix, unique per dataset (the key is "prefix:today")
+    :param today: datetime.date. the day the copy is for
+    :param url: str. URL to GET
+    :param params: dict or None. query-string parameters
+    :param parse: function or None. turns the raw body (bytes) into the JSON-serialisable value to cache
+    :return: str, dict or list, as cachedGet
+    """
+    key = f"{prefix}:{today}"
+    execute("DELETE FROM cache WHERE key LIKE ? AND key != ?", (f"{prefix}:%", key))
+    return cachedGet(key, url, params=params, parse=parse)

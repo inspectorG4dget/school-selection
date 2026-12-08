@@ -35,15 +35,13 @@ def recent(today):
     :param today: datetime.date. the day the history ends
     :return: list of dict. crashes, as from toCrash
     """
-    key = f"crashes:{today}"
-    db.execute("DELETE FROM cache WHERE key LIKE 'crashes:%' AND key != ?", (key,))
-    return db.cachedGet(key, URL,
-                        params = {"$select": ", ".join(FIELDS),
-                                  "$where": "(number_of_pedestrians_injured > 0 OR number_of_pedestrians_killed > 0)"
-                                            f" AND latitude > 40 AND crash_date >= '{since(MAX_MONTHS, today)}'",  # 0: unlocated
-                                  "$limit": LIMIT},
-                        parse = lambda content: [toCrash(r) for r in json.loads(content)],
-                        )
+    return db.dailyGet("crashes", today, URL,
+                       params = {"$select": ", ".join(FIELDS),
+                                 "$where": "(number_of_pedestrians_injured > 0 OR number_of_pedestrians_killed > 0)"
+                                           f" AND latitude > 40 AND crash_date >= '{since(MAX_MONTHS, today)}'",  # 0: unlocated
+                                 "$limit": LIMIT},
+                       parse = lambda content: [toCrash(r) for r in json.loads(content)],
+                       )
 
 
 def places(crashes, months, today, area=None):
