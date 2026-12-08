@@ -14,7 +14,13 @@ Enter an address and the app:
 4. optionally overlays the subway lines and bus routes crossing the searched area, with the nearest stops to your home
    and to each school;
 5. shows each school's yellow school bus service: its stop-to-school route numbers, how many general-education bus
-   delays and breakdowns were logged, and whether the selected grades are likely eligible for a bus or an OMNY card.
+   delays and breakdowns were logged, and whether the selected grades are likely eligible for a bus or an OMNY card;
+6. shows each school's average class size in every selected grade band, per program (Gen Ed, ICT, G&T, special-ed
+   classes, ...), from the newest DOE class size report: homeroom classes for K and grades 1–5, core-subject classes
+   (English, math, science, social studies; no AIS pull-out groups) for grades 6–8 and 9–12, which the report only
+   gives by band. Bridge classes spanning several grades are left out; special-ed self-contained classes, which the
+   report only gives for K–8 as a whole, get their own "K–8 combined" line. Hovering a program on a card explains it
+   (ICT, G&T, SC 12:1:1, ...). Charter and District 75 schools aren't in the report.
 
 ## Quick start
 
@@ -134,6 +140,7 @@ With many metrics most schools are non-dominated, so Tier 1 can be large.
 | [MTA GTFS static feeds](https://new.mta.info/developers) (`rrgtfsfeeds.s3.amazonaws.com`) | Subway and bus route paths, official route colours and stops |
 | [NYC Open Data](https://data.cityofnewyork.us/) — Office of Pupil Transportation: Transportation Sites (`hg3c-2jsy`), Routes by Transportation Sites (`fgqh-vfzz`), Routes (`8yac-vygm`), Bus Breakdown and Delays (`ez4e-fazm`) | Which schools get stop-to-school yellow buses, their route numbers and service types, and logged delays |
 | [Transportation eligibility](https://www.schools.nyc.gov/school-life/transportation/bus-eligibility) (NYC Public Schools), parsed by Claude | Grade × distance eligibility rules |
+| [Class size reports](https://infohub.nyced.org/reports/government-reports/class-size-reports) (NYC Public Schools InfoHub, school-level `.xlsx`) | Average class size per school, grade or grade band, and program; the newest report is picked up daily |
 | [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) (`/api/v1/data/school/app/snapshot`) | Report index, metric layout and per-school values; the latest released year is detected automatically |
 
 Private schools are not included.
@@ -148,6 +155,7 @@ geometry.py       Containment, neighbour detection and zone-to-district assignme
 snapshot.py       Snapshot index, metric definitions from the layout metadata, value parsing
 ranking.py        Non-dominated sorting, median imputation, city-average badge, per-tab ranking
 schoolBus.py      Yellow-bus data from NYC Open Data (OPT): stop-to-school schools, their routes, logged delays
+classSize.py      Class size reports from InfoHub: newest school workbook, counted classes, per-program averages
 eligibility.py    Bus-eligibility table: fetched, parsed by Claude when it changes, stored; grade/distance lookup
 transit.py        MTA subway and bus routes and stops from the GTFS feeds; route filtering and nearest stops
 db.py             SQLite fetch cache (DataFiles/schools.db)
