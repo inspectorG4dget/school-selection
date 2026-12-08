@@ -1018,7 +1018,7 @@ def searchPage():
         with st.expander("Public transit", expanded=True):
             modes = [m for m, label in TRANSIT_LABELS.items()
                      if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
-        with st.expander("Crime", expanded=True):
+        with st.expander("Safety", expanded=True):
             showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
             crashMonths = None  # None: crashes hidden
             if st.toggle("Show pedestrian crashes", value=False, key="showCrashes", persist_state="session"):
