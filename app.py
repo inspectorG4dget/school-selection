@@ -16,6 +16,7 @@ import db
 import eligibility
 import geocode
 import geometry
+import police
 import ranking
 import schoolBus
 import schoolSearch
@@ -39,6 +40,9 @@ HOME_SHAPE = ("<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='wh
 STOP_OUTLINE = "fill='white' stroke='rgb(60,60,60)' stroke-width='2.5' stroke-linejoin='round'"  # apart from school dots
 STOP_SHAPES = {"subway": f"<path d='M12 3 22 20H2z' {STOP_OUTLINE}/>",  # triangle
                "bus": f"<rect x='4' y='4' width='16' height='16' {STOP_OUTLINE}/>"}  # square
+POLICE_SHAPE = ("<path d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z' fill='rgb(20,50,140)' stroke='white'"  # navy shield,
+                " stroke-width='1.5' stroke-linejoin='round'/>")  # white outline
+POLICE_SIZE = 20  # icon pixels
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -49,6 +53,7 @@ HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
 SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
 NYC_VIEW = pdk.ViewState(latitude=40.73, longitude=-73.84, zoom=11.4)  # all five boroughs
 TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
+TOOLTIP = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}}  # every map's hover pop-up
 TABS_KEY = "schoolTabs"  # session key of the selected tab's label
 SCHOOL_KINDS = {"ES": "elementary schools", "MS": "middle schools", "HS": "high schools",  # tab -> its schools, in tooltips
                 "HST": "transfer high schools", "EC": "early childhood schools", "D75": "District 75 schools",
@@ -117,6 +122,7 @@ def svgIcon(shape):
 
 HOME_ICON = svgIcon(HOME_SHAPE)  # the searched address
 STOP_ICONS = {mode: svgIcon(shape) for mode, shape in STOP_SHAPES.items()}
+POLICE_ICON = svgIcon(POLICE_SHAPE)  # a precinct station house
 TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
                for n in range(1, TIER_COUNT + 1)]
 TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
@@ -158,6 +164,12 @@ def districtColors(shapes, numbers):
 def loadTransit(mode):
     """Every route (with its shapely shape) and stop of one transit mode, built once per session."""
     return transit.network(mode)
+
+
+@st.cache_resource(show_spinner="Locating NYPD precinct station houses…")
+def loadPolice():
+    """Every NYPD precinct station house with its coordinates, built once per session; unlocatable ones are left out."""
+    return [p for p in parallel(police.locate, police.precincts()) if p is not None]
 
 
 @st.cache_resource(ttl="1d", show_spinner="Loading school bus data (the first time takes about a minute)…")
@@ -683,6 +695,20 @@ def transitLayers(modes, area, location, schools):
             ]
 
 
+def policeLayers(show):
+    """Map layer of every NYPD precinct station house, as shields naming the precinct, address and phone on hover."""
+    if not show:
+        return []
+    return [pdk.Layer("IconLayer",
+                      [{**p, "icon": POLICE_ICON, "body": f"{p['address']}, {p['borough']}\n{p['phone']}"} for p in loadPolice()],
+                      id = "police",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = POLICE_SIZE,
+                      pickable = True,
+                      )]
+
+
 def activeTabLabel(labels):
     """
     The label of the selected school tab, which decides the schools on the map. The tab labels carry counts that change
@@ -749,6 +775,8 @@ def searchPage():
         with st.expander("Public transit", expanded=True):
             modes = [m for m, label in TRANSIT_LABELS.items()
                      if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
+        with st.expander("Crime", expanded=True):
+            showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
@@ -784,7 +812,12 @@ def searchPage():
         st.error(f"{location['label']} is not inside a NYC school district.")
     if area is None:
         refreshButton()  # the sidebar ends here when there is no area to show
-        st.pydeck_chart(pdk.Deck(layers=[], initial_view_state=NYC_VIEW), height=600)
+        st.pydeck_chart(pdk.Deck(layers = policeLayers(showPolice),
+                                 initial_view_state = NYC_VIEW,
+                                 tooltip = TOOLTIP,
+                                 ),
+                        height = 600,
+                        )
         st.stop()
 
     year = snapshot.latestYear()
@@ -831,7 +864,7 @@ def searchPage():
     active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
-    mapLayers += transitLayers(modes, area["union"], location, shown)
+    mapLayers += transitLayers(modes, area["union"], location, shown) + policeLayers(showPolice)  # under the schools
     byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
     for s in shown:
         byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
@@ -857,7 +890,7 @@ def searchPage():
                   ]
     deck = pdk.Deck(layers = mapLayers,
                     initial_view_state = pdk.ViewState(latitude=location["lat"], longitude=location["lon"], zoom=12),
-                    tooltip = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}},
+                    tooltip = TOOLTIP,
                     )
     event = st.pydeck_chart(deck, height=600, on_select="rerun", selection_mode="single-object", key=f"map-{location['label']}")
     clicked = event.selection.objects.get("schools", [])

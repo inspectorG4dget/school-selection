@@ -3,6 +3,7 @@ import pytest
 import streamlit.testing.v1
 
 import geocode
+import police
 import snapshot
 
 pytestmark = pytest.mark.live
@@ -16,6 +17,12 @@ def testServicesRespond():
     year = snapshot.latestYear()
     assert snapshot.schoolIndex(year)
     assert {"ES", "MS", "HS"} <= set(snapshot.metricDefinitions(year))
+
+
+def testPrecinctsLocated():
+    """Every precinct on the NYPD's page is found by GeoSearch, inside the five boroughs."""
+    located = [police.locate(p) for p in police.precincts()]
+    assert len(located) >= 77 and all(p is not None and 40.49 < p["lat"] < 40.92 and -74.26 < p["lon"] < -73.69 for p in located)
 
 
 def testAppSearch():
