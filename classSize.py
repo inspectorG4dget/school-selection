@@ -50,9 +50,9 @@ def describe(program):
             f" and {aides} paraprofessional{'s' if aides != '1' else ''}")
 
 
-def records(sheet):
-    """The rows of a worksheet as dicts keyed by its header row's column names."""
-    rows = sheet.iter_rows(values_only=True)
+def records(sheet, header=1):
+    """The rows of a worksheet under its header row (row number header) as dicts keyed by that row's column names."""
+    rows = sheet.iter_rows(min_row=header, values_only=True)
     header = next(rows)
     return (dict(zip(header, r)) for r in rows)
 

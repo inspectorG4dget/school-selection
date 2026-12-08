@@ -14,6 +14,7 @@ import streamlit as st
 import streamlit_searchbox
 
 import classSize
+import constituents
 import crashes
 import crime
 import db
@@ -275,6 +276,42 @@ def loadClassSize(today):
         return None
 
 
+@st.cache_resource(ttl="1d", show_spinner="Loading enrollment and teacher counts (the first time downloads two DOE reports)…")
+def loadConstituents(today):
+    """The newest DOE enrollment and teacher counts per school, re-checked daily; None if they couldn't be downloaded."""
+    try:
+        return constituents.latest(today)
+    except requests.RequestException as e:  # count lines stay hidden until the next daily reload
+        logging.warning(f"Enrollment and teacher counts not loaded: {e = }")
+        return None
+
+
+def constituentLines(school, bands, counts):
+    """
+    Lines on a school's enrollment in the selected grade bands it serves (the total, then each band's when there are several)
+    and its school-wide teacher count (the staff report doesn't break teachers out by grade), each from its newest DOE report
+    and labelled with its school year.
+    :param school: dict. directory record with locationCode and gradeSet
+    :param bands: list of str. selected grade bands (keys of GRADE_BANDS); EL and SE, which the enrollment report doesn't
+                  count, are left out
+    :param counts: dict or None. from loadConstituents
+    :return: list of str. none when the reports weren't loaded or neither lists the school (charters have no teacher count)
+    """
+    if counts is None:
+        return []
+    students, teachers = (counts[n]["schools"].get(school["locationCode"]) for n in ("students", "teachers"))
+    years = {n: c["year"].replace("-", "–") for n, c in counts.items()}
+    answer = [f"🧑‍🏫 {teachers['all']:,} teachers school-wide ({years['teachers']})"] if teachers is not None else []
+    served = [b for b in bands if set(GRADE_BANDS[b]) & school["gradeSet"] & set(constituents.GRADES)]
+    if students is None or not served:
+        return answer
+    perBand = {b: sum(students[c] for c in GRADE_BANDS[b]) for b in served}
+    if len(served) == 1:
+        return [f"🎒 {perBand[served[0]]:,} students in {served[0]} ({years['students']})"] + answer
+    return [f"🎒 {sum(perBand.values()):,} students in the selected grades ({years['students']}): "
+            f"{' · '.join(f'{n:,} in {b}' for b, n in perBand.items())}"] + answer
+
+
 def programSpan(program):
     """HTML of a class size report program's name, explained in its hover title (e.g. ICT -> Integrated Co-Teaching ...)."""
     return f"<span title='{html.escape(classSize.describe(program))}'>{html.escape(program)}</span>"
@@ -309,9 +346,14 @@ def classSizeLines(school, bands, sizes, markup=False):
 
 
 def schoolCaptions(school):
-    """Caption lines under a school card's title: its yellow-bus service, then its class sizes (programs explained on hover)."""
+    """
+    Caption lines under a school card's title: its yellow-bus service, its enrollment and teacher counts, then its class sizes
+    (programs explained on hover).
+    """
     if school["bus"]:
         st.caption("  \n".join(school["bus"]))  # markdown line breaks
+    if school["constituents"]:
+        st.caption("  \n".join(school["constituents"]))
     if school["classSizeHtml"]:
         st.caption("  \n".join(school["classSizeHtml"]), unsafe_allow_html=True)
 
@@ -663,7 +705,7 @@ def tooltipFields(school, entries, headline):
     lines = [schoolDetails(school)]
     if school["partial"]:
         lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
-    lines += school["bus"] + school["classSize"]
+    lines += school["bus"] + school["constituents"] + school["classSize"]
     for e in entries:
         lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
         lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
@@ -976,7 +1018,7 @@ def searchPage():
         with st.expander("Public transit", expanded=True):
             modes = [m for m, label in TRANSIT_LABELS.items()
                      if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
-        with st.expander("Crime", expanded=True):
+        with st.expander("Safety", expanded=True):
             showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
             crashMonths = None  # None: crashes hidden
             if st.toggle("Show pedestrian crashes", value=False, key="showCrashes", persist_state="session"):
@@ -1040,9 +1082,10 @@ def searchPage():
     with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
         schools = candidates(area, types, bands)
         bus, codes = loadSchoolBus(), {c for b in bands for c in GRADE_BANDS[b]}
-        sizes = loadClassSize(datetime.date.today())
+        sizes, counts = loadClassSize(datetime.date.today()), loadConstituents(datetime.date.today())
         for s in schools:
             s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"]))  # shown on the cards and the map
+            s["constituents"] = constituentLines(s, bands, counts)  # students and teachers, on the cards and the map
             s["classSize"] = classSizeLines(s, bands, sizes)  # plain text, for the map tooltip
             s["classSizeHtml"] = classSizeLines(s, bands, sizes, markup=True)  # for the cards
         tabs, unranked = rankSchools(schools, year, bucket / 100, byHeading)

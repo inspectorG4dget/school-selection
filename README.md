@@ -20,7 +20,11 @@ Enter an address and the app:
    (English, math, science, social studies; no AIS pull-out groups) for grades 6–8 and 9–12, which the report only
    gives by band. Bridge classes spanning several grades are left out; special-ed self-contained classes, which the
    report only gives for K–8 as a whole, get their own "K–8 combined" line. Hovering a program on a card explains it
-   (ICT, G&T, SC 12:1:1, ...). Charter and District 75 schools aren't in the report.
+   (ICT, G&T, SC 12:1:1, ...). Charter and District 75 schools aren't in the report;
+7. shows each school's enrollment in the selected grades, in total and per grade band (the newest DOE Demographic
+   Snapshot: audited October 31 register), and its school-wide number of teachers (the newest Local Law 226 school-based
+   staff report, which has no per-grade split, trails the snapshot by a year and leaves out charter schools), each
+   labelled with its school year.
 
 ## Quick start
 
@@ -141,6 +145,8 @@ With many metrics most schools are non-dominated, so Tier 1 can be large.
 | [NYC Open Data](https://data.cityofnewyork.us/) — Office of Pupil Transportation: Transportation Sites (`hg3c-2jsy`), Routes by Transportation Sites (`fgqh-vfzz`), Routes (`8yac-vygm`), Bus Breakdown and Delays (`ez4e-fazm`) | Which schools get stop-to-school yellow buses, their route numbers and service types, and logged delays |
 | [Transportation eligibility](https://www.schools.nyc.gov/school-life/transportation/bus-eligibility) (NYC Public Schools), parsed by Claude | Grade × distance eligibility rules |
 | [Class size reports](https://infohub.nyced.org/reports/government-reports/class-size-reports) (NYC Public Schools InfoHub, school-level `.xlsx`) | Average class size per school, grade or grade band, and program; the newest report is picked up daily |
+| [Demographic Snapshot](https://infohub.nyced.org/reports/students-and-schools/school-quality/information-and-data-overview) (NYC Public Schools InfoHub, `.xlsx`) | Enrollment per school and grade (newest school year in the workbook); the newest workbook is picked up daily |
+| [Report on school-based staff demographics](https://infohub.nyced.org/reports/government-reports/report-on-school-based-staff-demographics) (Local Law 226, InfoHub, `.xlsx`) | Number of teachers per district school; the newest yearly report is picked up daily |
 | [School Quality Snapshot](https://tools.nycenet.edu/snapshot/) (`/api/v1/data/school/app/snapshot`) | Report index, metric layout and per-school values; the latest released year is detected automatically |
 
 Private schools are not included.
@@ -156,6 +162,7 @@ snapshot.py       Snapshot index, metric definitions from the layout metadata, v
 ranking.py        Non-dominated sorting, median imputation, city-average badge, per-tab ranking
 schoolBus.py      Yellow-bus data from NYC Open Data (OPT): stop-to-school schools, their routes, logged delays
 classSize.py      Class size reports from InfoHub: newest school workbook, counted classes, per-program averages
+constituents.py   Enrollment per grade (Demographic Snapshot) and teacher counts (staff report) per school, from InfoHub
 eligibility.py    Bus-eligibility table: fetched, parsed by Claude when it changes, stored; grade/distance lookup
 transit.py        MTA subway and bus routes and stops from the GTFS feeds; route filtering and nearest stops
 db.py             SQLite fetch cache (DataFiles/schools.db)
