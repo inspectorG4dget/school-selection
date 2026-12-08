@@ -3,7 +3,7 @@
 # Run:    docker run -p 8501:8501 -v school-data:/app/DataFiles school-selection:v0   (or just: docker compose up)
 
 # ---- builder: resolve the hash-pinned lockfile into /app/.venv with Poetry (Poetry itself stays out of the final image)
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 POETRY_NO_INTERACTION=1
 RUN pip install poetry==2.5.2
 WORKDIR /app
@@ -11,7 +11,7 @@ COPY pyproject.toml poetry.lock poetry.toml ./
 RUN poetry install --only main --no-root
 
 # ---- runtime: the virtualenv and app code only, run as a non-root user
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 RUN useradd --create-home app
 WORKDIR /app
