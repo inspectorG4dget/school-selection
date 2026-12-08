@@ -1,5 +1,6 @@
 """Streamlit app: find NYC public and charter schools around an address and rank them into tiers from their Snapshots."""
 import concurrent.futures
+import datetime
 import html
 import logging
 import math
@@ -12,10 +13,13 @@ import shapely.geometry
 import streamlit as st
 import streamlit_searchbox
 
+import crashes
+import crime
 import db
 import eligibility
 import geocode
 import geometry
+import police
 import ranking
 import schoolBus
 import schoolSearch
@@ -39,6 +43,15 @@ HOME_SHAPE = ("<path d='M12 3 2 12h3v8h5v-6h4v6h5v-8h3z' fill='black' stroke='wh
 STOP_OUTLINE = "fill='white' stroke='rgb(60,60,60)' stroke-width='2.5' stroke-linejoin='round'"  # apart from school dots
 STOP_SHAPES = {"subway": f"<path d='M12 3 22 20H2z' {STOP_OUTLINE}/>",  # triangle
                "bus": f"<rect x='4' y='4' width='16' height='16' {STOP_OUTLINE}/>"}  # square
+POLICE_SHAPE = ("<path d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z' fill='rgb(20,50,140)' stroke='white'"  # navy shield,
+                " stroke-width='1.5' stroke-linejoin='round'/>")  # white outline
+POLICE_SIZE = 20  # icon pixels
+CRASH_RAMP = [[255, 150, 0], [210, 0, 0], [0, 0, 0]]  # orange -> red -> black: one crash -> the city's worst place
+CRASH_SIZE = 22  # icon pixels
+CRASH_KEY_STEPS = 5  # counts shown in the colour key under the map
+CRIME_COLORS = [[215, 25, 28], [250, 140, 0]]  # felonies red, misdemeanors orange (crime.CATEGORIES order)
+CRIME_BAR_SIZE = 120  # icon pixels; a full-height bar (the city's highest count) is half of it
+DEFAULT_CRASH_MONTHS = 12
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -49,6 +62,7 @@ HEADLINE = list(SHORT_LABELS)  # default tooltip metrics
 SHORT_LENGTH = 40  # other labels are cut at a word boundary to about this many characters
 NYC_VIEW = pdk.ViewState(latitude=40.73, longitude=-73.84, zoom=11.4)  # all five boroughs
 TOOLTIP_HTML = "<b>{name}</b><div style='white-space:pre-line'>{body}</div>"  # markup only here: values get escaped
+TOOLTIP = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}}  # every map's hover pop-up
 TABS_KEY = "schoolTabs"  # session key of the selected tab's label
 SCHOOL_KINDS = {"ES": "elementary schools", "MS": "middle schools", "HS": "high schools",  # tab -> its schools, in tooltips
                 "HST": "transfer high schools", "EC": "early childhood schools", "D75": "District 75 schools",
@@ -117,6 +131,7 @@ def svgIcon(shape):
 
 HOME_ICON = svgIcon(HOME_SHAPE)  # the searched address
 STOP_ICONS = {mode: svgIcon(shape) for mode, shape in STOP_SHAPES.items()}
+POLICE_ICON = svgIcon(POLICE_SHAPE)  # a precinct station house
 TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
                for n in range(1, TIER_COUNT + 1)]
 TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
@@ -158,6 +173,40 @@ def districtColors(shapes, numbers):
 def loadTransit(mode):
     """Every route (with its shapely shape) and stop of one transit mode, built once per session."""
     return transit.network(mode)
+
+
+@st.cache_resource(show_spinner="Locating NYPD precinct station houses…")
+def loadPolice():
+    """Every NYPD precinct station house with its coordinates, built once per session; unlocatable ones are left out."""
+    return [p for p in parallel(police.locate, police.precincts()) if p is not None]
+
+
+@st.cache_resource(ttl="1d", show_spinner="Loading pedestrian crashes (the first time each day downloads the city's data)…")
+def loadCrashes(today):
+    """Every pedestrian crash of the last crashes.MAX_MONTHS months up to today, citywide; kept for the day."""
+    return crashes.recent(today)
+
+
+@st.cache_resource(ttl="1d", show_spinner="Loading crimes reported this year (the first time each day downloads NYPD data)…")
+def loadCrime(today):
+    """
+    This year's felonies and misdemeanors by location, citywide, with their spatial index and the most of each reported near
+    any school in the directory (the top of the bar scale); kept for the day.
+    :param today: datetime.date. the day the data is for
+    :return: dict with locations, tree and most ([felonies, misdemeanors])
+    """
+    locations = crime.points(today)
+    tree = crime.index(locations)
+    places = {schoolSearch.mercatorToLatLon(s["x"], s["y"]) for s in loadDirectory()}  # directory points: no geocoding needed
+    counts = [crime.nearby(locations, tree, lat, lon) for lat, lon in places]
+    most = [max(max(c[i] for c in counts), 1) for i in range(len(crime.CATEGORIES))]  # at least 1: no division by zero
+    return {"locations": locations, "tree": tree, "most": most}
+
+
+@st.cache_resource(ttl="1d")
+def loadCrashMax(today, months):
+    """The most pedestrian crashes at any one place citywide in the last months up to today: the top of the colour scale."""
+    return max((p["crashes"] for p in crashes.places(loadCrashes(today), months, today)), default=1)
 
 
 @st.cache_resource(ttl="1d", show_spinner="Loading school bus data (the first time takes about a minute)…")
@@ -683,6 +732,130 @@ def transitLayers(modes, area, location, schools):
             ]
 
 
+def policeLayers(show):
+    """Map layer of every NYPD precinct station house, as shields naming the precinct, address and phone on hover."""
+    if not show:
+        return []
+    return [pdk.Layer("IconLayer",
+                      [{**p, "icon": POLICE_ICON, "body": f"{p['address']}, {p['borough']}\n{p['phone']}"} for p in loadPolice()],
+                      id = "police",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = POLICE_SIZE,
+                      pickable = True,
+                      )]
+
+
+def skullShape(color):
+    """Markup of a skull and crossbones in an RGB colour, outlined in white, drawn in a 24×24 box for svgIcon."""
+    fill = f"rgb({','.join(map(str, color))})"
+    bones, skull = "M4 14 20 21M20 14 4 21", "<circle cx='12' cy='9' r='7'/><rect x='8' y='11' width='8' height='6.5' rx='1.5'/>"
+    return (f"<path d='{bones}' stroke='white' stroke-width='5' stroke-linecap='round'/>"  # white outline, then the bones
+            f"<path d='{bones}' stroke='{fill}' stroke-width='3' stroke-linecap='round'/>"
+            f"<g fill='white' stroke='white' stroke-width='2.5' stroke-linejoin='round'>{skull}</g><g fill='{fill}'>{skull}</g>"
+            "<g fill='white'><circle cx='9.3' cy='9' r='1.9'/><circle cx='14.7' cy='9' r='1.9'/>"  # eyes,
+            "<path d='M12 11.6 10.9 13.6h2.2z'/></g>"  # nose
+            "<path d='M10.5 15.2v2.3M12 15.2v2.3M13.5 15.2v2.3' stroke='white' stroke-width='0.8'/>")  # and teeth
+
+
+def crashColor(count, most):
+    """RGB colour of a place's crash count on the orange -> red -> black ramp, log-scaled up to the city's highest count."""
+    return rampColor(CRASH_RAMP, math.log(count) / math.log(most) if most > 1 else 0)
+
+
+def crashLayers(months, area):
+    """
+    Map layer of the places in the area where vehicles hit pedestrians in the last months, as skull-and-crossbones icons
+    coloured by the place's crash count against the city's highest count (orange: one crash, black: the city's worst place),
+    with the colour key to show under the map.
+    :param months: int or None. months of history to show; None hides the layer
+    :param area: shapely geometry. the searched district, plus its neighbours when they are shown
+    :return: (list of pdk.Layer, str). the layers and the colour key's HTML; none and "" when hidden or not loaded
+    """
+    if months is None:
+        return [], ""
+    today = datetime.date.today()
+    try:
+        most = loadCrashMax(today, months)
+        places = crashes.places(loadCrashes(today), months, today, area)
+    except requests.RequestException as e:  # NYC Open Data is often briefly unavailable; the rest of the map still works
+        st.warning(f"Couldn't load pedestrian crash data: {e}")
+        return [], ""
+    icons = {n: svgIcon(skullShape(crashColor(n, most))) for n in {p["crashes"] for p in places}}  # one per distinct count
+    points = [{**p, "name": p["place"] if p["place"] else "Pedestrian crashes", "icon": icons[p["crashes"]],
+               "body": f"{p['crashes']} pedestrian crash{'es' if p['crashes'] > 1 else ''} in {months} months\n"
+                       f"{p['injured']} injured · {p['killed']} killed\nLatest: {p['last']}"}
+              for p in places]
+    keyCounts = sorted({round(most ** (i / (CRASH_KEY_STEPS - 1))) for i in range(CRASH_KEY_STEPS)})  # log-spaced, 1 to most
+    legend = " ".join([f"<span style='color:rgb({','.join(map(str, crashColor(n, most)))})'>☠</span> {n}" for n in keyCounts]
+                      + [f"pedestrian crashes at a place in {months} months (city's highest: {most})"])
+    return [pdk.Layer("IconLayer",
+                      points,
+                      id = "crashes",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = CRASH_SIZE,
+                      pickable = True,
+                      )], legend
+
+
+@st.cache_data(ttl="1d", show_spinner=False)
+def crimeDates(today):
+    """The year-to-date crime data's report dates as text, e.g. "1 Jan – 30 Sep 2026"; "this year" if they can't be read."""
+    try:
+        first, last = (datetime.date.fromisoformat(d) for d in crime.reportDates(today))
+    except requests.RequestException as e:  # only the wording suffers
+        logging.warning(f"Crime report dates not loaded: {e = }")
+        return "this year"
+    return f"{first.day} {first:%b} – {last.day} {last:%b %Y}"
+
+
+def crimeBars(counts, most):
+    """
+    Markup of a felony bar and a misdemeanor bar standing right of the centre of a 24×24 box (where the school's dot is),
+    each as tall as its count against the city's highest, which fills the box's top half; for svgIcon.
+    """
+    return "".join(f"<rect x='{x}' y='{12 - h:.2f}' width='3' height='{h:.2f}' fill='rgb({','.join(map(str, color))})'"
+                   " stroke='white' stroke-width='0.4'/>"
+                   for x, color, h in zip([13.5, 17], CRIME_COLORS, [12 * n / m for n, m in zip(counts, most)]))
+
+
+def crimeLayers(show, points, dates):
+    """
+    Map layer of a felony bar (red) and a misdemeanor bar (orange) beside each school on the map, as tall as the crimes
+    reported within crime.RADIUS in the data's dates against the most near any school in the city, with the key to show under
+    the map.
+    :param show: bool. draw the bars
+    :param points: list of dict. the schools' map points (lat, lon, name), one per address
+    :param dates: str. the data's report dates, from crimeDates
+    :return: (list of pdk.Layer, str). the layers and the key's HTML; none and "" when hidden or not loaded
+    """
+    if not show:
+        return [], ""
+    try:
+        data = loadCrime(datetime.date.today())
+    except requests.RequestException as e:  # NYC Open Data is often briefly unavailable; the rest of the map still works
+        st.warning(f"Couldn't load NYPD crime data: {e}")
+        return [], ""
+    bars = []
+    for p in points:
+        counts = crime.nearby(data["locations"], data["tree"], p["lat"], p["lon"])
+        bars.append({"lat": p["lat"], "lon": p["lon"], "name": p["name"], "icon": svgIcon(crimeBars(counts, data["most"])),
+                     "body": f"Reported within {crime.RADIUS} m:\n{counts[0]} felonies · {counts[1]} misdemeanors"})
+    legend = (" ".join(f"<span style='color:rgb({','.join(map(str, c))})'>▮</span> {label}"
+                       for c, label in zip(CRIME_COLORS, ["felonies", "misdemeanors"]))
+              + f" reported within {crime.RADIUS} m of a school, {dates}; a full bar is the most near any school in the city"
+              f" ({data['most'][0]} felonies, {data['most'][1]} misdemeanors)")
+    return [pdk.Layer("IconLayer",
+                      bars,
+                      id = "crimes",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = CRIME_BAR_SIZE,
+                      pickable = True,
+                      )], legend
+
+
 def activeTabLabel(labels):
     """
     The label of the selected school tab, which decides the schools on the map. The tab labels carry counts that change
@@ -749,6 +922,23 @@ def searchPage():
         with st.expander("Public transit", expanded=True):
             modes = [m for m, label in TRANSIT_LABELS.items()
                      if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
+        with st.expander("Crime", expanded=True):
+            showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
+            crashMonths = None  # None: crashes hidden
+            if st.toggle("Show pedestrian crashes", value=False, key="showCrashes", persist_state="session"):
+                crashMonths = st.slider("Months of crash history", 1, crashes.MAX_MONTHS, DEFAULT_CRASH_MONTHS,
+                                        help = "Show crashes that hurt or killed a pedestrian in this many recent months",
+                                        key = "crashMonths",
+                                        persist_state = "session",
+                                        )
+            crimeDateText = crimeDates(datetime.date.today())
+            showCrimes = st.toggle("Crimes Reported",
+                                   value = False,
+                                   help = f"Felonies and misdemeanors reported to the NYPD within {crime.RADIUS} m of each"
+                                          f" school, {crimeDateText} (the NYPD's year-to-date data, published quarterly)",
+                                   key = "showCrimes",
+                                   persist_state = "session",
+                                   )
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
             bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
@@ -784,7 +974,12 @@ def searchPage():
         st.error(f"{location['label']} is not inside a NYC school district.")
     if area is None:
         refreshButton()  # the sidebar ends here when there is no area to show
-        st.pydeck_chart(pdk.Deck(layers=[], initial_view_state=NYC_VIEW), height=600)
+        st.pydeck_chart(pdk.Deck(layers = policeLayers(showPolice),
+                                 initial_view_state = NYC_VIEW,
+                                 tooltip = TOOLTIP,
+                                 ),
+                        height = 600,
+                        )
         st.stop()
 
     year = snapshot.latestYear()
@@ -831,11 +1026,14 @@ def searchPage():
     active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
-    mapLayers += transitLayers(modes, area["union"], location, shown)
+    crashMarkers, crashLegend = crashLayers(crashMonths, area["union"])
+    mapLayers += transitLayers(modes, area["union"], location, shown) + crashMarkers + policeLayers(showPolice)  # under schools
     byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
     for s in shown:
         byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
     points = [mapPoint(group, tabEntries, set(headline), SCHOOL_KINDS[active]) for group in byPlace.values()]
+    crimeMarkers, crimeLegend = crimeLayers(showCrimes, points, crimeDateText)
+    mapLayers += crimeMarkers  # under the schools' dots
     mapLayers += [pdk.Layer("ScatterplotLayer",
                             points,
                             id = "schools",
@@ -857,13 +1055,16 @@ def searchPage():
                   ]
     deck = pdk.Deck(layers = mapLayers,
                     initial_view_state = pdk.ViewState(latitude=location["lat"], longitude=location["lon"], zoom=12),
-                    tooltip = {"html": TOOLTIP_HTML, "style": {"maxWidth": "420px", "fontSize": "12px"}},
+                    tooltip = TOOLTIP,
                     )
     event = st.pydeck_chart(deck, height=600, on_select="rerun", selection_mode="single-object", key=f"map-{location['label']}")
     clicked = event.selection.objects.get("schools", [])
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
     st.caption(TIER_LEGEND, unsafe_allow_html=True)
+    for legend in (crashLegend, crimeLegend):
+        if legend:
+            st.caption(legend, unsafe_allow_html=True)
     st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools "
                f"({len(shown)} on the map, from the selected tab) · "
                f"Snapshot {year}")
