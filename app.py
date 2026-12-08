@@ -13,6 +13,7 @@ import shapely.geometry
 import streamlit as st
 import streamlit_searchbox
 
+import classSize
 import crashes
 import crime
 import db
@@ -32,6 +33,9 @@ DEFAULT_TYPES = {"DOE", "Charter", "Pre-K Center"}
 GRADE_BANDS = {"EL (EarlyLearn, infant–toddler)": ["EL"], "3K": ["3K"], "Pre-K": ["PK"], "K": ["0K"],  # checkbox -> codes
                "Grades 1–5": ["01", "02", "03", "04", "05"], "Grades 6–8": ["06", "07", "08"],
                "Grades 9–12": ["09", "10", "11", "12"], "SE (special-education seats)": ["SE"]}
+CLASS_SIZE_KINDS = {"K": "homeroom", "Grades 1–5": "homeroom",  # bands in the class size report -> classes counted
+                    "Grades 6–8": "core subjects", "Grades 9–12": "core subjects"}
+NOT_IN_CLASS_SIZE = {"Charter": "charter schools aren't in it", "D75": "District 75 schools aren't in it"}  # type -> why
 BAND_LEVEL = {"Grades 6–8": "middle", "Grades 9–12": "high", "SE (special-education seats)": None}  # others: elementary
 LEVEL_COLORS = {"elementary": [230, 120, 20], "middle": [130, 60, 180], "high": [0, 140, 140]}
 TIER_RAMP = [[0, 104, 55], [102, 189, 99], [255, 255, 191], [253, 174, 97], [215, 48, 39]]  # best -> worst, evenly spaced
@@ -261,6 +265,57 @@ def busLines(school, codes, bus, home):
                      for first, last, service in runs]
 
 
+@st.cache_resource(ttl="1d", show_spinner="Loading class sizes (the first time downloads the DOE's latest class size report)…")
+def loadClassSize(today):
+    """The newest DOE class size report (label and per-school rows), re-checked daily; None if it couldn't be downloaded."""
+    try:
+        return classSize.latest(today)
+    except requests.RequestException as e:  # class size lines stay hidden until the next daily reload
+        logging.warning(f"Class size report not loaded: {e = }")
+        return None
+
+
+def programSpan(program):
+    """HTML of a class size report program's name, explained in its hover title (e.g. ICT -> Integrated Co-Teaching ...)."""
+    return f"<span title='{html.escape(classSize.describe(program))}'>{html.escape(program)}</span>"
+
+
+def classSizeLines(school, bands, sizes, markup=False):
+    """
+    Text lines on a school's average class sizes in each selected grade band it serves, one figure per program, from the
+    DOE's class size report: homeroom classes for K-5, core-subject classes for 6-8 and 9-12.
+    :param school: dict. directory record with type, locationCode and gradeSet
+    :param bands: list of str. selected grade bands (keys of GRADE_BANDS)
+    :param sizes: dict or None. from loadClassSize
+    :param markup: bool. True explains each program name on hover (HTML, for st.caption with unsafe_allow_html); False gives
+                   plain text (the map tooltip escapes HTML)
+    :return: list of str. none when the report wasn't loaded or the school serves no selected K-12 band
+    """
+    served = [b for b in bands if b in CLASS_SIZE_KINDS and set(GRADE_BANDS[b]) & school["gradeSet"]]
+    if sizes is None or not served:
+        return []
+    rows = sizes["schools"].get(school["locationCode"], [])
+    found = [(b, classSize.averages(rows, set(GRADE_BANDS[b]))) for b in served]
+    if {c for b in served for c in GRADE_BANDS[b]} & classSize.COMBINED_GRADES:  # special classes: reported for K-8 as a whole
+        found.append(("Special classes, K–8 combined", classSize.averages(rows, {classSize.COMBINED})))
+    label = programSpan if markup else str
+    lines = [f"{b} ({CLASS_SIZE_KINDS.get(b, 'homeroom')}): {' · '.join(f'{label(p)} {a:.1f} ({c})' for p, a, c in averages)}"
+             for b, averages in found if averages]
+    if not lines:
+        why = NOT_IN_CLASS_SIZE.get(school["type"])
+        return [f"👥 No class sizes for the selected grades in the {sizes['label']} report{f' ({why})' if why else ''}"]
+    hint = "; hover a program for what it means" if markup else ""
+    return [f"👥 Average students per class, by program (number of classes in brackets; {sizes['label']} report{hint}):"] + lines
+
+
+def schoolCaptions(school):
+    """Caption lines under a school card's title: its yellow-bus service, then its class sizes (programs explained on hover)."""
+    if school["bus"]:
+        st.caption("  \n".join(school["bus"]))  # markdown line breaks
+    if school["classSizeHtml"]:
+        st.caption("  \n".join(school["classSizeHtml"]), unsafe_allow_html=True)
+
+
 @st.cache_data(show_spinner="Loading the school directory…")
 def loadDirectory():
     """Return every school in the schoolsearch.schools.nyc directory."""
@@ -486,8 +541,7 @@ def renderCard(entry, year):
         dbn = f"<span style='color:gray'>{row['dbn']}</span>"
         title.markdown(f"{schoolHeader(school, link, year)} {dbn}{badges}", unsafe_allow_html=True)
         st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
-        if school["bus"]:
-            st.caption("  \n".join(school["bus"]))  # markdown line breaks
+        schoolCaptions(school)
         table = [{"Metric": m["label"],
                   "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
                           else formatValue(m["key"], entry["values"][m["key"]])),
@@ -609,7 +663,7 @@ def tooltipFields(school, entries, headline):
     lines = [schoolDetails(school)]
     if school["partial"]:
         lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
-    lines += school["bus"]
+    lines += school["bus"] + school["classSize"]
     for e in entries:
         lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
         lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
@@ -986,8 +1040,11 @@ def searchPage():
     with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
         schools = candidates(area, types, bands)
         bus, codes = loadSchoolBus(), {c for b in bands for c in GRADE_BANDS[b]}
+        sizes = loadClassSize(datetime.date.today())
         for s in schools:
             s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"]))  # shown on the cards and the map
+            s["classSize"] = classSizeLines(s, bands, sizes)  # plain text, for the map tooltip
+            s["classSizeHtml"] = classSizeLines(s, bands, sizes, markup=True)  # for the cards
         tabs, unranked = rankSchools(schools, year, bucket / 100, byHeading)
     for tab, tiers in tabs.items():
         for n, tier in enumerate(tiers, 1):
@@ -1080,8 +1137,7 @@ def searchPage():
                     with st.container(border=True):
                         st.markdown(schoolHeader(s), unsafe_allow_html=True)
                         st.caption(schoolDetails(s))
-                        if s["bus"]:
-                            st.caption("  \n".join(s["bus"]))  # markdown line breaks
+                        schoolCaptions(s)
                         st.caption(f"**Not ranked:** {' '.join(s['reasons'])}")
                 continue
             entries = [e for tier in tabs[tab] for e in tier]
