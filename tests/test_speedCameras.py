@@ -31,13 +31,18 @@ def saved(name, fetch, tmp_path_factory):
         return json.load(infile)
 
 
-@pytest.fixture(scope="module")
-def sample(tmp_path_factory):
-    """Staten Island's grouped ticket rows (street_name, intersecting_street, n) in FY2027."""
+def sampleTickets(tmp_path_factory):
+    """Staten Island's grouped ticket rows (street_name, intersecting_street, n) in FY2027; also used by test_app."""
     return saved("speed-camera-tickets-ST.json",
                  lambda: [r for p in speedCameras.periods(DATASET, TODAY) for r in speedCameras.tickets(DATASET, "ST", p)],
                  tmp_path_factory,
                  )
+
+
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    """Staten Island's grouped ticket rows, from sampleTickets."""
+    return sampleTickets(tmp_path_factory)
 
 
 @pytest.fixture(scope="module")
