@@ -4,6 +4,7 @@ import datetime
 import html
 import logging
 import math
+import time
 import urllib.parse
 
 import pydeck as pdk
@@ -26,6 +27,7 @@ import ranking
 import schoolBus
 import schoolSearch
 import snapshot
+import speedCameras
 import transit
 
 SCHOOL_TYPES = {"DOE": "DOE", "Charter": "Charter", "District 75": "D75", "Transfer": "Transfer",  # checkbox -> type code
@@ -51,9 +53,12 @@ STOP_SHAPES = {"subway": f"<path d='M12 3 22 20H2z' {STOP_OUTLINE}/>",  # triang
 POLICE_SHAPE = ("<path d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z' fill='rgb(20,50,140)' stroke='white'"  # navy shield,
                 " stroke-width='1.5' stroke-linejoin='round'/>")  # white outline
 POLICE_SIZE = 20  # icon pixels
-CRASH_RAMP = [[255, 150, 0], [210, 0, 0], [0, 0, 0]]  # orange -> red -> black: one crash -> the city's worst place
+CRASH_RAMP = [[255, 150, 0], [210, 0, 0], [0, 0, 0]]  # orange -> red -> black: one crash (or ticket) -> the pool's highest
 CRASH_SIZE = 22  # icon pixels
-CRASH_KEY_STEPS = 5  # counts shown in the colour key under the map
+KEY_STEPS = 5  # counts shown in a colour key under the map
+CAMERA_SIZE = 24  # icon pixels
+DISTRICT_COUNTIES = {**dict.fromkeys(range(1, 7), "MN"), **dict.fromkeys(range(7, 13), "BX"),  # school district -> borough
+                     **dict.fromkeys([*range(13, 24), 32], "BK"), **dict.fromkeys(range(24, 31), "QN"), 31: "ST"}
 CRIME_COLORS = [[215, 25, 28], [250, 140, 0]]  # felonies red, misdemeanors orange (crime.CATEGORIES order)
 CRIME_BAR_SIZE = 120  # icon pixels; a full-height bar (the city's highest count) is half of it
 DEFAULT_CRASH_MONTHS = 12
@@ -184,6 +189,12 @@ def loadTransit(mode):
 def loadPolice():
     """Every NYPD precinct station house with its coordinates, built once per session; unlocatable ones are left out."""
     return [p for p in parallel(police.locate, police.precincts()) if p is not None]
+
+
+@st.cache_resource(show_spinner="Loading NYPD precinct boundaries…")
+def loadPrecinctShapes():
+    """Every NYPD precinct's boundary, by precinct number, built once per session."""
+    return police.boundaries()
 
 
 @st.cache_resource(ttl="1d", show_spinner="Loading pedestrian crashes (the first time each day downloads the city's data)…")
@@ -434,10 +445,31 @@ def partialBands(grades, bands):
     return [b for b in bands if len(GRADE_BANDS[b]) > 1 and set(GRADE_BANDS[b]) & grades and not set(GRADE_BANDS[b]) <= grades]
 
 
-def parallel(function, items):
-    """Map function over items with a small thread pool (I/O-bound cache misses), preserving order."""
+def parallel(function, items, progress=lambda _done: None):
+    """
+    Map function over items with a small thread pool (I/O-bound cache misses), preserving order.
+    :param function: function. applied to each item
+    :param items: list. the inputs
+    :param progress: function. called on this (the script's) thread with the number of items done after each one
+    :return: list. function's result for each item
+    """
+    answer = []
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        return list(pool.map(function, items))
+        for result in pool.map(function, items):
+            answer.append(result)
+            progress(len(answer))
+    return answer
+
+
+def waitFor(function, text, container=st):
+    """Run function on a worker thread, showing the seconds waited after text in container, so a slow download looks alive."""
+    slot, start = container.empty(), time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        future = pool.submit(function)
+        while not concurrent.futures.wait([future], timeout=1).done:
+            slot.info(f"{text}… {time.monotonic() - start:.0f} s")
+    slot.empty()
+    return future.result()
 
 
 def locateSchool(school):
@@ -828,12 +860,20 @@ def transitLayers(modes, area, location, schools):
             ]
 
 
-def policeLayers(show):
-    """Map layer of every NYPD precinct station house, as shields naming the precinct, address and phone on hover."""
+def policeLayers(show, area, location):
+    """
+    Map layer of the NYPD station houses of the precincts overlapping the area, and the one nearest the address, as shields
+    naming the precinct, address and phone on hover.
+    :param show: bool. draw the layer
+    :param area: shapely geometry. the searched district, plus its neighbours when they are shown
+    :param location: dict. the searched address (lat, lon)
+    :return: list of pdk.Layer. none when hidden
+    """
     if not show:
         return []
+    precincts = police.nearby(loadPolice(), loadPrecinctShapes(), area, location["lat"], location["lon"])
     return [pdk.Layer("IconLayer",
-                      [{**p, "icon": POLICE_ICON, "body": f"{p['address']}, {p['borough']}\n{p['phone']}"} for p in loadPolice()],
+                      [{**p, "icon": POLICE_ICON, "body": f"{p['address']}, {p['borough']}\n{p['phone']}"} for p in precincts],
                       id = "police",
                       get_position = ["lon", "lat"],
                       get_icon = "icon",
@@ -854,9 +894,16 @@ def skullShape(color):
             "<path d='M10.5 15.2v2.3M12 15.2v2.3M13.5 15.2v2.3' stroke='white' stroke-width='0.8'/>")  # and teeth
 
 
-def crashColor(count, most):
-    """RGB colour of a place's crash count on the orange -> red -> black ramp, log-scaled up to the city's highest count."""
+def countColor(count, most):
+    """RGB colour of a count (a place's crashes, a camera's tickets) on the orange -> red -> black ramp, log-scaled to most."""
     return rampColor(CRASH_RAMP, math.log(count) / math.log(most) if most > 1 else 0)
+
+
+def countLegend(most, glyph, text):
+    """Colour key under the map for icons coloured by countColor: glyphs for log-spaced counts from 1 to most, then text."""
+    keyCounts = sorted({round(most ** (i / (KEY_STEPS - 1))) for i in range(KEY_STEPS)})
+    return " ".join([f"<span style='color:rgb({','.join(map(str, countColor(n, most)))})'>{glyph}</span> {n:,}"
+                     for n in keyCounts] + [text])
 
 
 def crashLayers(months, area):
@@ -877,14 +924,12 @@ def crashLayers(months, area):
     except requests.RequestException as e:  # NYC Open Data is often briefly unavailable; the rest of the map still works
         st.warning(f"Couldn't load pedestrian crash data: {e}")
         return [], ""
-    icons = {n: svgIcon(skullShape(crashColor(n, most))) for n in {p["crashes"] for p in places}}  # one per distinct count
+    icons = {n: svgIcon(skullShape(countColor(n, most))) for n in {p["crashes"] for p in places}}  # one per distinct count
     points = [{**p, "name": p["place"] if p["place"] else "Pedestrian crashes", "icon": icons[p["crashes"]],
                "body": f"{p['crashes']} pedestrian crash{'es' if p['crashes'] > 1 else ''} in {months} months\n"
                        f"{p['injured']} injured · {p['killed']} killed\nLatest: {p['last']}"}
               for p in places]
-    keyCounts = sorted({round(most ** (i / (CRASH_KEY_STEPS - 1))) for i in range(CRASH_KEY_STEPS)})  # log-spaced, 1 to most
-    legend = " ".join([f"<span style='color:rgb({','.join(map(str, crashColor(n, most)))})'>☠</span> {n}" for n in keyCounts]
-                      + [f"pedestrian crashes at a place in {months} months (city's highest: {most})"])
+    legend = countLegend(most, "☠", f"pedestrian crashes at a place in {months} months (city's highest: {most})")
     return [pdk.Layer("IconLayer",
                       points,
                       id = "crashes",
@@ -893,6 +938,127 @@ def crashLayers(months, area):
                       get_size = CRASH_SIZE,
                       pickable = True,
                       )], legend
+
+
+def cameraShape(color):
+    """Markup of a camera in an RGB colour, outlined in white, its lens facing up (north) in a 24×24 box for svgIcon."""
+    return (f"<g fill='rgb({','.join(map(str, color))})' stroke='white' stroke-width='1.5' stroke-linejoin='round'>"
+            "<path d='M9.5 10 7 3.5h10L14.5 10z'/><rect x='6' y='10' width='12' height='10' rx='2'/></g>"  # lens cone, body
+            "<circle cx='12' cy='15' r='2.2' fill='white'/>")
+
+
+def ordinal(n):
+    """English ordinal of a positive integer: 1 -> "1st", 12 -> "12th", 23 -> "23rd"."""
+    return f"{n}{'th' if 11 <= n % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+@st.cache_resource(ttl="1d", show_spinner="Finding this year's speed camera tickets on NYC Open Data…")
+def loadSpeedCameraData(today):
+    """The fiscal year's ticket dataset (id, fiscalYear, updated), looked up once a day."""
+    return speedCameras.dataset(today)
+
+
+def cameraKey(data, county):
+    """Cache key of one borough's built speed cameras, for one monthly update of the ticket data."""
+    return f"speedCameras:{county}:{speedCameras.version(data)}"
+
+
+def buildCameras(data, county, status):
+    """
+    Build and cache one borough's speed cameras: count its tickets on NYC Open Data and locate every camera through
+    Geoclient, showing the progress in status (in the sidebar, so the map stays on screen meanwhile).
+    :param data: dict. the ticket dataset, from loadSpeedCameraData
+    :param county: str. borough code (a key of speedCameras.BOROUGHS)
+    :param status: st container. where the progress is shown
+    """
+    borough, periods = speedCameras.BOROUGHS[county], speedCameras.periods(data, datetime.date.today())
+    places = speedCameras.locations([r for i, period in enumerate(periods, 1)  # a month at a time: a whole borough can time out
+                                     for r in waitFor(lambda: speedCameras.tickets(data, county, period),  # run before the next
+                                                      f"Counting {borough}'s FY{data['fiscalYear']} speed camera tickets on NYC"
+                                                      f" Open Data: part {i} of {len(periods)}",
+                                                      status,
+                                                      )])
+    bar = status.progress(0.0)
+    located = [c for c in parallel(lambda place: speedCameras.locate(place, county), places,
+                                   progress = lambda done: bar.progress(done / len(places),
+                                                                        text = f"Locating {borough}'s speed cameras: {done:,}"
+                                                                               f" of {len(places):,} places",
+                                                                        ),
+                                   )
+               if c is not None]
+    bar.empty()
+    logging.info(f"Speed camera places located in {borough}: {len(located)} of {len(places)}")  # test_live checks the share
+    db.forgetOthers(f"speedCameras:{county}", cameraKey(data, county))  # last month's cameras
+    db.put(cameraKey(data, county), speedCameras.merge(located))
+    speedCameras.forgetTickets(county)  # kept only so an interrupted build resumes where it stopped
+
+
+def loadMissingCameras(counties, status):
+    """
+    Build the boroughs' speed cameras that speedCameraLayers found missing, then rerun to draw them; called once the rest of
+    the page is drawn. A failed download is reported in status and retried on the next run.
+    :param counties: list of str. borough codes to build; none does nothing
+    :param status: st container. where the progress or the failure is shown
+    """
+    try:
+        for county in counties:
+            buildCameras(loadSpeedCameraData(datetime.date.today()), county, status)
+    except requests.RequestException as e:  # NYC Open Data or Geoclient unavailable (or the key refused)
+        status.warning(f"Couldn't load speed camera data: {e}")
+    else:
+        if counties:
+            st.rerun()  # draw the built cameras
+
+
+def speedCameraLayers(show, citywide, area):
+    """
+    Map layer of the speed cameras in the area, as camera icons facing their oncoming traffic, coloured by their tickets this
+    fiscal year against the busiest camera of the pool (the area's boroughs, or the city), with the colour key to show under
+    the map.
+    :param show: bool. draw the layer
+    :param citywide: bool. compare against every camera in the city rather than the area's boroughs
+    :param area: dict. from findArea (district, neighbors, union)
+    :return: (list of pdk.Layer, str, list of str). the layers, the colour key's HTML and the boroughs whose cameras aren't
+             built yet (for loadMissingCameras; the layer waits for them); none, "" and none when hidden or not loaded
+    """
+    if not show:
+        return [], "", []
+    counties = (list(speedCameras.BOROUGHS) if citywide
+                else sorted({DISTRICT_COUNTIES[d] for d in area["neighbors"] | {area["district"]}}))
+    try:
+        data = loadSpeedCameraData(datetime.date.today())
+    except requests.RequestException as e:  # NYC Open Data unavailable; the rest still works
+        st.warning(f"Couldn't load speed camera data: {e}")
+        return [], "", []
+    built = {county: db.get(cameraKey(data, county)) for county in counties}
+    missing = [county for county, cameras in built.items() if cameras is None]
+    if missing:
+        return [], "📷 Loading speed cameras… (progress in the sidebar)", missing
+    pool = [c for cameras in built.values() for c in cameras]
+    poolName = "the city" if citywide else " and ".join(speedCameras.BOROUGHS[c] for c in counties)
+    most = max((c["tickets"] for c in pool), default=1)
+    inside = shapely.contains_xy(area["union"], [c["lon"] for c in pool], [c["lat"] for c in pool])
+    shown = [c for c, isInside in zip(pool, inside) if isInside]
+    icons = {n: svgIcon(cameraShape(countColor(n, most))) for n in {c["tickets"] for c in shown}}  # one per distinct count
+    year = data["fiscalYear"]
+    points = [{**c, "icon": icons[c["tickets"]],
+               "body": "\n".join([f"{speedCameras.DIRECTION_NAMES[c['direction']]} traffic" if c["direction"] is not None
+                                  else "Traffic direction not recorded",
+                                  f"{c['tickets']:,} speeding tickets in FY{year} (since 1 Jul {year - 1})",
+                                  f"{ordinal(1 + sum(p['tickets'] > c['tickets'] for p in pool))} busiest of {len(pool):,}"
+                                  f" cameras in {poolName}"])}
+              for c in shown]
+    legend = countLegend(most, "■", f"speed camera tickets in FY{year} (busiest camera in {poolName}: {most:,});"
+                                    " each camera faces the traffic it photographs")
+    return [pdk.Layer("IconLayer",
+                      points,
+                      id = "speedCameras",
+                      get_position = ["lon", "lat"],
+                      get_icon = "icon",
+                      get_size = CAMERA_SIZE,
+                      get_angle = "angle",
+                      pickable = True,
+                      )], legend, []
 
 
 @st.cache_data(ttl="1d", show_spinner=False)
@@ -1021,6 +1187,17 @@ def searchPage():
             showSchoolBus = st.toggle("Show school yellow buses", value=False, key="showSchoolBus", persist_state="session")
         with st.expander("Safety", expanded=True):
             showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
+            hasKey = speedCameras.geoclientKey() != ""  # without one the toggle is greyed out, keeping its stored value
+            showSpeedCameras = st.toggle("Show speed cameras",
+                                         value = False,
+                                         help = ("School-zone speed cameras, coloured by this fiscal year's tickets" if hasKey
+                                                 else "Needs a NYC Geoclient key (free at api-portal.nyc.gov) in the"
+                                                      f" {speedCameras.KEY_VARIABLE} environment variable"),
+                                         key = "showSpeedCameras",
+                                         persist_state = "session",
+                                         disabled = not hasKey,
+                                         ) and hasKey
+            cameraStatus = st.container()  # the speed cameras' download progress, drawn after the map
             crashMonths = None  # None: crashes hidden
             if st.toggle("Show pedestrian crashes", value=False, key="showCrashes", persist_state="session"):
                 crashMonths = st.slider("Months of crash history", 1, crashes.MAX_MONTHS, DEFAULT_CRASH_MONTHS,
@@ -1049,6 +1226,15 @@ def searchPage():
                                   key = "byHeading",
                                   persist_state = "session",
                                   )
+            speedCameraCitywide = st.toggle("Compare speed cameras citywide",
+                                            value = False,
+                                            help = "Colour and rank speed cameras against every camera in the city, not just the"
+                                                   " searched area's borough (needs Show speed cameras on). The first time"
+                                                   " locates every camera in the city, which takes a few minutes",
+                                            key = "speedCameraCitywide",
+                                            persist_state = "session",
+                                            disabled = not showSpeedCameras,
+                                            ) and showSpeedCameras
 
     myLocation = st.session_state.get("myLocation")  # set by the locate button's callback, before this rerun
     search, locate = st.columns([6, 1], vertical_alignment="center")
@@ -1071,7 +1257,7 @@ def searchPage():
         st.error(f"{location['label']} is not inside a NYC school district.")
     if area is None:
         refreshButton()  # the sidebar ends here when there is no area to show
-        st.pydeck_chart(pdk.Deck(layers = policeLayers(showPolice),
+        st.pydeck_chart(pdk.Deck(layers = [],  # map layers need a searched area
                                  initial_view_state = NYC_VIEW,
                                  tooltip = TOOLTIP,
                                  ),
@@ -1129,7 +1315,9 @@ def searchPage():
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
     crashMarkers, crashLegend = crashLayers(crashMonths, area["union"])
-    mapLayers += transitLayers(modes, area["union"], location, shown) + crashMarkers + policeLayers(showPolice)  # under schools
+    cameraMarkers, cameraLegend, missingCameras = speedCameraLayers(showSpeedCameras, speedCameraCitywide, area)
+    mapLayers += (transitLayers(modes, area["union"], location, shown) + crashMarkers + cameraMarkers  # under the schools
+                  + policeLayers(showPolice, area["union"], location))
     byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
     for s in shown:
         byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
@@ -1164,7 +1352,7 @@ def searchPage():
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
     st.caption(TIER_LEGEND, unsafe_allow_html=True)
-    for legend in (crashLegend, crimeLegend):
+    for legend in (crashLegend, cameraLegend, crimeLegend):
         if legend:
             st.caption(legend, unsafe_allow_html=True)
     st.caption(f"{location['label']} · District {area['district']} · {neighborText} · {len(schools)} schools "
@@ -1173,6 +1361,7 @@ def searchPage():
 
     if not tabCodes:
         st.info("No schools match these filters.")
+        loadMissingCameras(missingCameras, cameraStatus)
         st.stop()
     for label, tab, container in zip(labels, tabCodes, st.tabs(labels, key=TABS_KEY, on_change="rerun")):
         with container:
@@ -1206,6 +1395,7 @@ def searchPage():
                     with st.container(height=TIER_HEIGHT if len(shown) > 1 else "content"):
                         for e in shown:
                             renderCard(e, year)
+    loadMissingCameras(missingCameras, cameraStatus)  # last, so the whole page stays on screen while they download
 
 
 st.set_page_config(page_title="NYC School Selection", layout="wide")

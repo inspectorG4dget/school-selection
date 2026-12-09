@@ -3,4 +3,4 @@
 DataFiles/
 __pycache__/
 .pytest_cache/
-.streamlit/secrets.toml
+.env
