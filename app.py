@@ -1015,9 +1015,10 @@ def searchPage():
                                       key = "tolerance",
                                       persist_state = "session",
                                       )
-        with st.expander("Public transit", expanded=True):
+        with st.expander("Transit", expanded=True):
             modes = [m for m, label in TRANSIT_LABELS.items()
                      if st.toggle(f"Show {label}", value=False, key=f"transit-{m}", persist_state="session")]
+            showSchoolBus = st.toggle("Show school yellow buses", value=False, key="showSchoolBus", persist_state="session")
         with st.expander("Safety", expanded=True):
             showPolice = st.toggle("Show police precincts", value=False, key="showPolice", persist_state="session")
             crashMonths = None  # None: crashes hidden
@@ -1081,10 +1082,11 @@ def searchPage():
     year = snapshot.latestYear()
     with st.spinner("Finding schools and fetching their Snapshots (first search in an area takes a minute)…"):
         schools = candidates(area, types, bands)
-        bus, codes = loadSchoolBus(), {c for b in bands for c in GRADE_BANDS[b]}
+        bus = loadSchoolBus() if showSchoolBus else None  # yellow-bus data is downloaded only when shown
+        codes = {c for b in bands for c in GRADE_BANDS[b]}
         sizes, counts = loadClassSize(datetime.date.today()), loadConstituents(datetime.date.today())
         for s in schools:
-            s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"]))  # shown on the cards and the map
+            s["bus"] = busLines(s, codes, bus, (location["lat"], location["lon"])) if showSchoolBus else []  # cards and map
             s["constituents"] = constituentLines(s, bands, counts)  # students and teachers, on the cards and the map
             s["classSize"] = classSizeLines(s, bands, sizes)  # plain text, for the map tooltip
             s["classSizeHtml"] = classSizeLines(s, bands, sizes, markup=True)  # for the cards

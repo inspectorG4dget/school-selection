@@ -26,11 +26,13 @@ def testPrecinctsLocated():
 
 
 def testAppSearch():
-    """A real address yields its district, ranked tabs and tier expanders without exceptions."""
+    """A real address yields its district, ranked tabs, tier expanders and yellow-bus lines without exceptions."""
     app = streamlit.testing.v1.AppTest.from_file(APP, default_timeout=900)
     app.run()  # the searchbox component can't be typed into here, so set its result as if a suggestion were picked
     app.session_state["addressSearch"]["result"] = geocode.geocode("280 Albany Ave, Brooklyn")
+    app.session_state["showSchoolBus"] = True  # yellow-bus data is downloaded only when its toggle is on
     app.run()
     assert not app.exception
-    assert "District 17" in app.caption[0].value
+    assert any("District 17" in c.value for c in app.caption)  # the search summary; the map's tier legend may come first
     assert app.tabs and app.expander[0].label.startswith("Tier 1: ")
+    assert any("🚌" in c.value for c in app.caption)  # the school cards' yellow-bus lines
