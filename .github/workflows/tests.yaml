@@ -60,6 +60,8 @@ jobs:
       - name: Install dependencies (hash-pinned lockfile)
         run: poetry install --no-interaction  # poetry.toml puts the virtualenv in .venv/
       - name: Run tests
+        env:
+          NYC_GEOCLIENT_KEY: ${{ secrets.NYC_GEOCLIENT_KEY }}  # empty on Dependabot and fork PRs, which skip the Geoclient test
         run: .venv/bin/pytest -m "${{ matrix.suite.marker }}" -rA 2>&1 | tee pytest.log
       - name: Report test status
         if: always()

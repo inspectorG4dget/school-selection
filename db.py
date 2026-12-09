@@ -45,7 +45,7 @@ def clear():
     execute("DELETE FROM cache")
 
 
-def cachedGet(key, url, params=None, text=False, parse=None):
+def cachedGet(key, url, params=None, text=False, parse=None, headers=HEADERS, timeout=TIMEOUT):
     """
     Return the response for url from the cache, fetching and caching it on a miss.
     :param key: str. cache key, unique per logical request
@@ -53,13 +53,15 @@ def cachedGet(key, url, params=None, text=False, parse=None):
     :param params: dict or None. query-string parameters
     :param text: bool. True to cache the body as text, False to parse it as JSON
     :param parse: function or None. turns the raw body (bytes) into the JSON-serialisable value to cache, overriding text
+    :param headers: dict. HTTP headers, e.g. HEADERS plus an API key
+    :param timeout: float. seconds to wait for the server, for queries slower than TIMEOUT
     :return: str, dict or list, or None when the server answers 404
     """
     answer = get(key)
     if answer is not None:
         return answer
     for attempt in range(RETRIES):
-        response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
         if response.status_code < 500:
             break
         time.sleep(2 ** attempt if attempt < RETRIES - 1 else 0)  # 1, 2, 4 s between attempts; no wait after the last
@@ -71,16 +73,22 @@ def cachedGet(key, url, params=None, text=False, parse=None):
     return answer
 
 
-def dailyGet(prefix, today, url, params=None, parse=None):
+def forgetOthers(prefix, key):
+    """Delete every cached row whose key starts with "prefix:" except key itself: the older versions of key's data."""
+    execute("DELETE FROM cache WHERE key LIKE ? AND key != ?", (f"{prefix}:%", key))
+
+
+def dailyGet(prefix, version, url, params=None, parse=None, timeout=TIMEOUT):
     """
-    cachedGet for data the source keeps updating: cached under a key for today, deleting the copies of earlier days.
-    :param prefix: str. cache key prefix, unique per dataset (the key is "prefix:today")
-    :param today: datetime.date. the day the copy is for
+    cachedGet for data the source keeps updating: cached under a key for its version, deleting the copies of other versions.
+    :param prefix: str. cache key prefix, unique per dataset (the key is "prefix:version")
+    :param version: datetime.date or str. the copy's version: today's date for data re-read daily, or a dataset's update stamp
     :param url: str. URL to GET
     :param params: dict or None. query-string parameters
     :param parse: function or None. turns the raw body (bytes) into the JSON-serialisable value to cache
+    :param timeout: float. seconds to wait for the server
     :return: str, dict or list, as cachedGet
     """
-    key = f"{prefix}:{today}"
-    execute("DELETE FROM cache WHERE key LIKE ? AND key != ?", (f"{prefix}:%", key))
-    return cachedGet(key, url, params=params, parse=parse)
+    key = f"{prefix}:{version}"
+    forgetOthers(prefix, key)
+    return cachedGet(key, url, params=params, parse=parse, timeout=timeout)
