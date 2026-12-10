@@ -4,6 +4,9 @@ down to an area, the last on real elementary Snapshots from two districts fetche
 """
 import json
 import os
+import pickle
+import subprocess
+import sys
 
 import pytest
 
@@ -159,3 +162,40 @@ def testAreaTiersCityPool(sample):
     assert all(e["school"]["located"] for e in shown)  # the area's own records
     assert not any("rank" in e for tier in cityTiers for e in tier)  # the citywide ranking is left as it was
     assert found == [{**schools[0], "reasons": ["why"]}]
+
+
+def smallerTier(sample, bucket, byHeading, target, district=None):
+    """ranking.smallerTier over the sample, the area being one of DISTRICTS (or, by default, the whole sample)."""
+    codes = {r["dbn"][2:] for r in sample["reports"] if district is None or r["dbn"].startswith(district)}
+    return ranking.smallerTier(entries(sample["reports"]), sample["definitions"], codes, bucket, byHeading, target)
+
+
+def testSmallerTierWidensBucket(sample):
+    """
+    Keeping heading averaging off, the first wider bucket that brings Tier 1 down to the target wins (bucket 19), though
+    an earlier one comes close (bucket 11: 6 schools) and some widen Tier 1 again (bucket 6: 15 after 12 at bucket 5).
+    """
+    assert smallerTier(sample, 0, False, 5) == (19, False, 5)
+
+
+def testSmallerTierCountsTheArea(sample):
+    """Ranked over both districts, only the area's schools in its best tier count: 4 of district 17's at bucket 11."""
+    assert smallerTier(sample, 0, False, 5, DISTRICTS[1]) == (11, False, 4)
+
+
+def testSmallerTierFlipsAveraging(sample):
+    """With no wider bucket left, heading averaging is flipped and every bucket tried from 0 (bucket 12 works)."""
+    assert smallerTier(sample, ranking.MAX_BUCKET, False, 5) == (12, True, 5)
+    assert smallerTier(sample, 3, True, 2) == (14, True, 2)  # averaging kept while a wider bucket works
+
+
+def testSmallerTierNothingWorks(sample):
+    """No setting brings Tier 1 below 2 schools: no suggestion."""
+    assert smallerTier(sample, 0, False, 1) is None
+
+
+def testSmallerTierScript(sample):
+    """Run as a script, as the app's child process, ranking.py reads smallerTier's pickled arguments and answers on stdout."""
+    args = (entries(sample["reports"]), sample["definitions"], {r["dbn"][2:] for r in sample["reports"]}, 0, False, 5)
+    done = subprocess.run([sys.executable, ranking.__file__], input=pickle.dumps(args), capture_output=True, check=True)
+    assert pickle.loads(done.stdout) == ranking.smallerTier(*args) == (19, False, 5)

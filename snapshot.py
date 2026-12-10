@@ -4,6 +4,8 @@ import datetime
 import io
 import re
 
+import requests
+
 import db
 
 SITE = "https://tools.nycenet.edu"
@@ -22,9 +24,22 @@ def schoolIndex(year):
     return None if text is None else list(csv.DictReader(io.StringIO(text)))
 
 
-def fetch(year, dbn, reportType):
-    """Return one school's Snapshot as {varname: value string}; empty when the school has no such report."""
-    rows = db.cachedGet(f"snapshot:{year}:{dbn}:{reportType}", f"{API}/{year}/{dbn}/{reportType}")
+def fetch(year, dbn, reportType, skipErrors=False):
+    """
+    Return one school's Snapshot as {varname: value string}; empty when the school has no such report.
+    :param year: int. Snapshot year
+    :param dbn: str. the school's DBN
+    :param reportType: str. e.g. EMS or HS
+    :param skipErrors: bool. True returns an empty Snapshot (not cached, so retried later) when the server keeps failing
+    :return: dict of str -> str
+    :raises requests.HTTPError: when the server keeps failing (5xx) or refuses the request, unless skipErrors
+    """
+    try:
+        rows = db.cachedGet(f"snapshot:{year}:{dbn}:{reportType}", f"{API}/{year}/{dbn}/{reportType}")
+    except requests.HTTPError as e:
+        if not skipErrors:
+            raise e
+        return {}
     return {r["varname"]: r["value"] for r in rows}
 
 

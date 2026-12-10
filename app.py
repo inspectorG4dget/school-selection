@@ -4,6 +4,9 @@ import datetime
 import html
 import logging
 import math
+import pickle
+import subprocess
+import sys
 import time
 import urllib.parse
 
@@ -79,6 +82,9 @@ SCHOOL_KINDS = {"ES": "elementary schools", "MS": "middle schools", "HS": "high 
                 "Unranked": "unranked schools"}
 TOOLTIP_RULE = "─" * 40  # separates the schools sharing one map point (values are escaped, so no <hr>)
 TIER_HEIGHT = 700  # px; a tier's cards scroll inside this
+TIER_TARGET = 5  # default largest Tier 1 before a smaller one is suggested
+ON_OFF = {True: "on", False: "off"}  # a toggle's state, in the Tier 1 suggestion's text
+TIER_POLL = "2s"  # how often a running Tier 1 search is checked
 COMPARE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",  # fixed categorical order (CVD-validated reference palette)
                   "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # ...which also caps a comparison at 8 schools
 DISTRICT_COLORS = [[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COMPARE_COLORS]  # same palette as RGB, for district borders
@@ -524,7 +530,7 @@ def rankSchools(schools, year, bucket=0, byHeading=False, progress=lambda _done,
     """
     index, definitions, upcoming = loadSnapshotMeta(year)
     reports = [(s, row) for s in schools for row in index.get(s["locationCode"], [])]
-    datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]),
+    datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"], skipErrors=True),
                      reports,
                      lambda done: progress(done, len(reports)),
                      )
@@ -716,6 +722,94 @@ def compareDialog(entries):
     compareCharts(entries)
 
 
+def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byHeading=False, target=0):
+    """
+    Start, keep or stop the background search for settings that shrink the open tab's Tier 1 (see ranking.smallerTier).
+    A search runs in a child process per signature (ranking.py run as a script, so the app isn't re-imported there); a new
+    signature kills the old one. Nothing starts when the Tier 1 is small enough or its signature was declined.
+    :param signature: tuple or None. what the search depends on (tab, address, filters, settings); None stops any search
+    :param pool: list of tiers. the open tab's whole ranked pool (citywide or the area's), before cutting to the area
+    :param tiers: list of tiers. the open tab's area tiers (from ranking.areaTiers)
+    :param definitions: list of dict. the open tab's metric definitions
+    :param bucket: int. current bucket width in percentage points
+    :param byHeading: bool. current heading averaging
+    :param target: int. largest acceptable Tier 1
+    :return: None. the search is kept in st.session_state.tierSearch
+    """
+    running = st.session_state.get("tierSearch")
+    if running is not None and running["signature"] == signature:
+        return  # already searching (or searched) for this
+    if running is not None:
+        running["process"].terminate()  # stale: its inputs changed (no-op if finished)
+        running["process"].wait()  # reap it
+        running["process"].stdout.close()
+        del st.session_state.tierSearch
+    if signature is None or signature in st.session_state.get("declinedTiers", set()) or len(tiers[0]) <= target:
+        return
+    entries = [{"school": {"locationCode": e["school"]["locationCode"]}, "data": e["data"]} for tier in pool for e in tier]
+    codes = {e["school"]["locationCode"] for tier in tiers for e in tier}
+    process = subprocess.Popen([sys.executable, ranking.__file__], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    process.stdin.write(pickle.dumps((entries, definitions, codes, bucket, byHeading, target)))
+    process.stdin.close()
+    st.session_state.tierSearch = {"signature": signature, "process": process, "done": False,
+                                   "tier": f"Tier {tiers[0][0]['tier']}", "size": len(tiers[0]), "bucket": bucket,
+                                   "byHeading": byHeading}
+
+
+@st.fragment(run_every=TIER_POLL)
+def pollTierSearch():
+    """While a Tier 1 search runs, check it; when it finds settings, rerun the page to suggest them (else stay quiet)."""
+    search = st.session_state.tierSearch
+    if search["process"].poll() is None:
+        return  # still searching
+    search["done"] = True
+    with search["process"].stdout as infile:
+        found = pickle.loads(infile.read()) if search["process"].returncode == 0 else None  # else it crashed
+    if found is None:
+        return
+    st.session_state.tierSuggestion = found
+    st.rerun(scope="app")
+
+
+def tierChanges(bucket, byHeading, search):
+    """The settings that change from the search's to (bucket, byHeading), as text, e.g. ["Bucket size 0 → 7"]."""
+    return ([f"Bucket size {search['bucket']} → {bucket}"] if bucket != search["bucket"] else []) + \
+        ([f"averaging within headings {ON_OFF[search['byHeading']]} → {ON_OFF[byHeading]}"]
+         if byHeading != search["byHeading"] else [])
+
+
+def applyTier(bucket, byHeading):
+    """
+    Apply button's callback: set the ranking settings before their widgets are drawn, and leave a confirmation for the
+    page's next full run to toast (a callback of a dialog, which reruns as a fragment, mustn't draw anything itself).
+    """
+    st.session_state.bucket, st.session_state.byHeading = bucket, byHeading
+    st.session_state.tierToast = f"Ranking settings updated: Bucket size {bucket}, averaging within headings {ON_OFF[byHeading]}"
+
+
+def declineTier():
+    """No thanks button's (and the dialog's dismissal) callback: don't suggest for this signature again this session."""
+    st.session_state.declinedTiers = st.session_state.get("declinedTiers", set()) | {st.session_state.tierSearch["signature"]}
+
+
+@st.dialog("Fewer Tier 1 schools", on_dismiss=declineTier)
+def tierDialog(tab, suggestion):
+    """
+    Modal suggesting the settings found by the Tier 1 search.
+    :param tab: str. the open tab's name
+    :param suggestion: tuple (bucket, byHeading, size). from ranking.smallerTier
+    """
+    search = st.session_state.tierSearch
+    bucket, byHeading, size = suggestion
+    st.write(f"{search['tier']} of {tab} has {search['size']} schools. That's a lot of top-tier schools. Adjusting"
+             f" {', '.join(tierChanges(bucket, byHeading, search))}, would reduce the number of top-tier schools to {size},"
+             " bubbling up the best of the best.")
+    apply, decline = st.columns(2)
+    if (apply.button("Apply", type="primary", on_click=applyTier, args=(bucket, byHeading), width="stretch")
+            or decline.button("No thanks", on_click=declineTier, width="stretch")):
+        st.rerun()  # the whole page, not just the dialog: closes it and re-ranks
+
+
 def comparePage():
     """
     Compare page: one tab per Snapshot tab, each with a picker over every school that has that report (preselected with
@@ -742,7 +836,7 @@ def comparePage():
                                     key = f"comparePick-{tab}",
                                     )
             rows = [reports[tab][dbn] for dbn in picked]
-            datas = parallel(lambda row: snapshot.fetch(year, row["dbn"], row["report_type"]), rows)
+            datas = parallel(lambda row: snapshot.fetch(year, row["dbn"], row["report_type"], skipErrors=True), rows)
             compareCharts([{"school": {"name": row["school"]}, "row": row, "metrics": definitions[tab], "filled": {},
                             "imputed": set(), "values": {m["key"]: snapshot.parseValue(data.get(m["key"], ""))
                                                          for m in definitions[tab]}}
@@ -1272,7 +1366,7 @@ def searchPage():
                                    )
         headlineSlot = st.container()  # placeholder: the metric choices come from the ranked schools, known after the search
         with st.expander(label='Advanced Comparison Settings'):  # groups the ranking controls visually
-            bucket = st.slider("Bucket size (percentage points)", 0, 25, 0,
+            bucket = st.slider("Bucket size (percentage points)", 0, ranking.MAX_BUCKET, 0,
                                help = "Round values into buckets (5 → 100-95%, 95-90%, …) so near-equal schools tie; 0 = off",
                                key = "bucket",
                                persist_state = "session",
@@ -1317,7 +1411,22 @@ def searchPage():
                                                 key = "tierCitywide",
                                                 persist_state = "session",
                                                 ) else ""  # after each tier number
+        with st.expander(label="Advanced settings"):
+            target = None  # None: no suggestions
+            if st.toggle("Suggest a smaller Tier 1",
+                         value = True,
+                         help = "When the open tab's Tier 1 has more schools than this, look for bucket and averaging settings"
+                                " that shrink it",
+                         key = "suggestTiers",
+                         persist_state = "session",
+                         ):
+                target = st.slider("Largest Tier 1 before suggesting", 1, 20, TIER_TARGET,
+                                   key = "tierTarget",
+                                   persist_state = "session",
+                                   )
 
+    if "tierToast" in st.session_state:  # left by the Tier 1 suggestion's Apply button
+        st.toast(st.session_state.pop("tierToast"))
     myLocation = st.session_state.get("myLocation")  # set by the locate button's callback, before this rerun
     search, locate = st.columns([6, 1], vertical_alignment="center")
     with search:
@@ -1403,6 +1512,20 @@ def searchPage():
     active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
+    signature = ((active, location["label"], tuple(sorted(types)), tuple(bands), includeNeighbors, tolerance, bucket, byHeading,
+                  tierPool, target) if target is not None and active in tabs else None)  # what a Tier 1 search depends on
+    tierSearch(signature,
+               pool = ranked[0].get(active),
+               tiers = tabs.get(active),
+               definitions = loadSnapshotMeta(year)[1].get(active),
+               bucket = bucket,
+               byHeading = byHeading,
+               target = target,
+               )
+    if "tierSuggestion" in st.session_state:
+        tierDialog(snapshot.TAB_NAMES[active], st.session_state.pop("tierSuggestion"))
+    elif not st.session_state.get("tierSearch", {"done": True})["done"]:  # a search is running
+        pollTierSearch()
     crashMarkers, crashLegend = crashLayers(crashMonths, area["union"], crashCitywide)
     cameraMarkers, cameraLegend, missingCameras = speedCameraLayers(showSpeedCameras, speedCameraCitywide, area)
     mapLayers += (transitLayers(modes, area["union"], location, shown) + crashMarkers + cameraMarkers  # under the schools
