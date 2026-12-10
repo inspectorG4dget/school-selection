@@ -4,6 +4,9 @@ down to an area, the last on real elementary Snapshots from two districts fetche
 """
 import json
 import os
+import pickle
+import subprocess
+import sys
 
 import pytest
 
@@ -189,3 +192,10 @@ def testSmallerTierFlipsAveraging(sample):
 def testSmallerTierNothingWorks(sample):
     """No setting brings Tier 1 below 2 schools: no suggestion."""
     assert smallerTier(sample, 0, False, 1) is None
+
+
+def testSmallerTierScript(sample):
+    """Run as a script, as the app's child process, ranking.py reads smallerTier's pickled arguments and answers on stdout."""
+    args = (entries(sample["reports"]), sample["definitions"], {r["dbn"][2:] for r in sample["reports"]}, 0, False, 5)
+    done = subprocess.run([sys.executable, ranking.__file__], input=pickle.dumps(args), capture_output=True, check=True)
+    assert pickle.loads(done.stdout) == ranking.smallerTier(*args) == (19, False, 5)

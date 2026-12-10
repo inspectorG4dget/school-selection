@@ -10,7 +10,10 @@ import hashlib
 import json
 import math
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 import requests
@@ -246,7 +249,8 @@ def tierRun(run, monkeypatch, tmp_path_factory):
     :param run: pytest fixture. see run
     :param monkeypatch: pytest fixture. undoes the stubs after the test
     :param tmp_path_factory: pytest fixture. for the first download of the sample
-    :return: function(**state) -> AppTest. the finished search, its Tier 1 search's child process waited for
+    :return: function(wait=True, **state) -> AppTest. the finished search, its Tier 1 search's child process waited for
+             unless wait is False
     """
     data = {r["dbn"]: r["data"] for r in test_ranking.sampleSnapshots(tmp_path_factory)["reports"]}
     y = schoolSearch.EARTH_RADIUS * math.log(math.tan(math.pi / 4 + math.radians(TIER_LAT) / 2))  # Web Mercator
@@ -261,10 +265,10 @@ def tierRun(run, monkeypatch, tmp_path_factory):
     streamlit.cache_data.clear()  # an earlier test's (empty) directory is cached for the whole process
     streamlit.cache_resource.clear()
 
-    def search(**state):
-        """Search with the given session state, then wait for the Tier 1 search the page started, if any."""
+    def search(wait=True, **state):
+        """Search with the given session state, then (if wait) wait for the Tier 1 search the page started, if any."""
         app, _asked = run(**state)
-        if "tierSearch" in app.session_state:
+        if wait and "tierSearch" in app.session_state:
             app.session_state["tierSearch"]["process"].wait(60)
         return app
     return search
@@ -319,3 +323,15 @@ def testTierSuggestionsOff(tierRun):
     assert not [s for s in app.slider if s.key == "tierTarget"] and "tierSearch" not in app.session_state
     app.run()
     assert tierDialogText(app) is None
+
+
+def testTierSearchRestarts(tierRun):
+    """Changing an input while a search runs kills that search (reaped, pipe closed) and starts one for the new signature."""
+    app = tierRun(wait=False)
+    stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=subprocess.PIPE)  # outlives the run
+    app.session_state["tierSearch"] = {**app.session_state["tierSearch"], "process": stale, "done": False}
+    signature = app.session_state["tierSearch"]["signature"]
+    app.slider(key="tierTarget").set_value(6).run()
+    assert stale.returncode == -signal.SIGTERM and stale.stdout.closed
+    assert app.session_state["tierSearch"]["signature"] != signature and app.session_state["tierSearch"]["process"] is not stale
+    app.session_state["tierSearch"]["process"].wait(60)
