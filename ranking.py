@@ -84,7 +84,8 @@ def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=Fal
     :param maxMissing: float. see impute
     :param bucket: float. see rankVectors
     :param byHeading: bool. see rankVectors
-    :return: tuple (tiers: list of list of entry sorted by badge, unranked: list of entry)
+    :return: tuple (tiers: list of list of entry sorted by badge, each entry with its tier number (1 = best) added,
+             unranked: list of entry)
     """
     for e in entries:
         e["metrics"] = [{**m, "city": snapshot.parseValue(e["data"].get(m["cityKey"], "")) if m["cityKey"] else None}
@@ -99,4 +100,28 @@ def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=Fal
         e["filled"], e["imputed"] = f, i
     fronts = nonDominatedSort(rankVectors(filled, metricDefs, bucket, byHeading))
     tiers = [sorted((ranked[i] for i in front), key=lambda e: -e["badge"]) for front in fronts]
+    for n, front in enumerate(fronts, 1):
+        for i in front:
+            ranked[i]["tier"] = n
     return tiers, [e for e in entries if e["badge"] is None]
+
+
+def areaTiers(tabs, unranked, schools):
+    """
+    Cut a ranking down to the area's schools, keeping each entry's tier number (so citywide tiers can start deep and have
+    gaps). Entries are copies, leaving a cached ranking untouched; each points to the area's own record of its school
+    (located, with its bus and class size lines) and gains "rank", its tier's place among the area's tiers, which picks
+    its colour.
+    :param tabs: dict of tab code -> list of tiers (as from rankTab). a ranking of every tab, e.g. from app.rankSchools
+    :param unranked: list of dict. school records with locationCode and reasons
+    :param schools: list of dict. the area's school records (with locationCode)
+    :return: tuple (tabs, unranked), as given, of the area's schools only
+    """
+    bySchool = {s["locationCode"]: s for s in schools}
+    answer = {}
+    for tab, tiers in tabs.items():
+        tiers = [t for t in ([e for e in tier if e["school"]["locationCode"] in bySchool] for tier in tiers) if t]
+        tiers = [[{**e, "school": bySchool[e["school"]["locationCode"]], "rank": k} for e in tier]
+                 for k, tier in enumerate(tiers, 1)]
+        answer.update({tab: tiers} if tiers else {})
+    return answer, [{**bySchool[s["locationCode"]], "reasons": s["reasons"]} for s in unranked if s["locationCode"] in bySchool]

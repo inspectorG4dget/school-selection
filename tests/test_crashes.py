@@ -16,9 +16,8 @@ BOX = (-73.96, 40.66, -73.92, 40.68)  # lon/lat box around Crown Heights, Brookl
 TODAY = datetime.date(2025, 7, 1)  # the sample holds the six months before this day
 
 
-@pytest.fixture(scope="module")
-def sample(tmp_path_factory):
-    """Raw rows of the pedestrian crashes inside BOX in the six months before TODAY."""
+def sampleRows(tmp_path_factory):
+    """Raw rows of the pedestrian crashes inside BOX in the six months before TODAY; also used by test_app."""
     infilepath = os.path.join(TEST_DATA, "pedestrian-crashes.json")
     if not os.path.exists(infilepath):
         realDb, db.DBPATH = db.DBPATH, str(tmp_path_factory.mktemp("crashes") / "fetch.db")  # retrying fetch, rows kept as-is
@@ -35,6 +34,12 @@ def sample(tmp_path_factory):
             json.dump(rows, outfile)
     with open(infilepath) as infile:
         return json.load(infile)
+
+
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    """Raw rows of the pedestrian crashes, from sampleRows."""
+    return sampleRows(tmp_path_factory)
 
 
 def testToCrash(sample):
@@ -67,6 +72,16 @@ def testPlaces(sample):
     assert all(p["last"] >= crashes.since(2, TODAY) for p in recent)
     west = shapely.geometry.box(BOX[0], BOX[1], (BOX[0] + BOX[2]) / 2, BOX[3])
     assert all(p["lon"] <= (BOX[0] + BOX[2]) / 2 + 1e-4 for p in crashes.places(found, 6, TODAY, west))
+
+
+def testMost(sample):
+    """The top of the colour scale is the most crashes at one place of the pool: the area's no higher than the city's."""
+    found = [crashes.toCrash(r) for r in sample]
+    city = crashes.places(found, 6, TODAY)
+    west = crashes.places(found, 6, TODAY, shapely.geometry.box(BOX[0], BOX[1], (BOX[0] + BOX[2]) / 2, BOX[3]))
+    assert crashes.most(city) == max(p["crashes"] for p in city) > 1
+    assert crashes.most(west) == max(p["crashes"] for p in west) <= crashes.most(city)
+    assert crashes.most([]) == 1  # no crash in the area
 
 
 def testRecent(sample, monkeypatch, tmp_path):

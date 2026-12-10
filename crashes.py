@@ -68,3 +68,8 @@ def places(crashes, months, today, area=None):
         place["killed"] += c["killed"]
         place["last"] = max(place["last"], c["date"])
     return list(answer.values())
+
+
+def most(places):
+    """The most crashes at any one of the places (as from places), at least 1: the top of a colour scale."""
+    return max((p["crashes"] for p in places), default=1)

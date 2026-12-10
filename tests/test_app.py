@@ -1,9 +1,11 @@
 """
-App tests for the speed camera and police layers: the real app run by Streamlit's AppTest on a throwaway cache, with Staten
-Island's real ticket counts and the real NYPD precinct page and boundaries (all from DataFiles/testData/); Geoclient,
-GeoSearch and the school data are stubbed, so no schools are drawn and only the district boundaries are downloaded.
+App tests for the speed camera, police, crime and crash layers and the comparison pools: the real app run by Streamlit's
+AppTest on a throwaway cache, with Staten Island's real ticket counts, the real NYPD precinct page and boundaries, and real
+crimes and pedestrian crashes around Crown Heights (all from DataFiles/testData/); Geoclient, GeoSearch and the school data
+are stubbed, so no schools are drawn and only the district boundaries are downloaded.
 """
 import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -12,10 +14,12 @@ import sqlite3
 import pytest
 import requests
 import shapely.geometry
+import streamlit
 import streamlit.testing.v1
 
 import classSize
 import constituents
+import crashes
 import crime
 import db
 import geometry
@@ -23,7 +27,10 @@ import police
 import schoolSearch
 import snapshot
 import speedCameras
+import test_crashes
+import test_crime
 import test_police
+import test_ranking
 import test_speedCameras
 
 APP = f"{__file__.rsplit('/tests/', 1)[0]}/app.py"
@@ -166,3 +173,63 @@ def testPolice(run):
                              HOME["lon"])
     assert [p["name"] for p in layer(app, "police")] == [p["name"] for p in expected]
     assert {120, 121, 122, 123} <= {police.number(p) for p in expected}  # the island's four precincts
+
+
+def captions(app):
+    """Every caption's text, joined: the keys under the map."""
+    return "\n".join(c.value for c in app.caption)
+
+
+def testCrimePools(run, monkeypatch, tmp_path_factory):
+    """The crime pool toggle is greyed out while crimes are hidden; on, the key names the pool a full bar is the most of."""
+    locations = crime.toPoints(test_crime.sampleRows(tmp_path_factory))
+    monkeypatch.setattr(crime, "points", lambda _today: locations)
+    app, _asked = run()
+    assert app.toggle(key="crimeCitywide").disabled and app.toggle(key="crimeCitywide").value  # citywide by default
+    app, _asked = run(showCrimes=True)
+    assert not app.toggle(key="crimeCitywide").disabled
+    assert "a full bar is the most near any school in the city" in captions(app)
+    app, _asked = run(showCrimes=True, crimeCitywide=False)
+    assert "a full bar is the most near any school on the map (1 felonies, 1 misdemeanors)" in captions(app)  # no school drawn
+
+
+def testCrashPools(run, monkeypatch, tmp_path_factory):
+    """The crash pool toggle is greyed out while crashes are hidden; on, the colour scale tops out at the pool's worst place."""
+    found = [crashes.toCrash(r) for r in test_crashes.sampleRows(tmp_path_factory)]
+    monkeypatch.setattr(crashes, "recent", lambda _today: found)
+    city = crashes.most(crashes.places(found, crashes.MAX_MONTHS, datetime.date.today()))
+    app, _asked = run()
+    assert app.toggle(key="crashCitywide").disabled and app.toggle(key="crashCitywide").value  # citywide by default
+    app, _asked = run(showCrashes=True, crashMonths=crashes.MAX_MONTHS)
+    assert not app.toggle(key="crashCitywide").disabled
+    assert f"(city's highest: {city})" in captions(app) and city > 1
+    app, _asked = run(showCrashes=True, crashMonths=crashes.MAX_MONTHS, crashCitywide=False)
+    assert "(area's highest: 1)" in captions(app)  # the Brooklyn sample has no crash on Staten Island
+
+
+def testTierPools(run):
+    """Tiers are the area's by default, with the usual key; ranked citywide, the key says so."""
+    app, _asked = run()
+    assert not app.toggle(key="tierCitywide").value and "Tier 7+" in captions(app)
+    app, _asked = run(tierCitywide=True)
+    assert "(tiers ranked citywide)" in captions(app) and "Tier 7+" not in captions(app)
+
+
+def testCityRanking(run, monkeypatch, tmp_path_factory):
+    """
+    Ranked citywide over real Snapshots (of Brooklyn and Manhattan schools: none in the searched area), the ranking reports
+    its progress without breaking its cache: the first run ranks the city and the second reuses it, and both draw the map.
+    """
+    data = {r["dbn"]: r["data"] for r in test_ranking.sampleSnapshots(tmp_path_factory)["reports"]}
+    monkeypatch.setattr(schoolSearch, "schools", lambda: [{"locationCode": dbn[2:], "name": dbn, "type": "DOE",
+                                                           "grades": "01,02,03,04,05", "x": -8230000, "y": 4965000}
+                                                          for dbn in data])  # directory points in Brooklyn
+    monkeypatch.setattr(snapshot, "latestYear", lambda: test_ranking.SAMPLE_YEAR)
+    fetched = []
+    monkeypatch.setattr(snapshot, "fetch", lambda _year, dbn, _reportType: fetched.append(dbn) or data[dbn])
+    streamlit.cache_data.clear()  # an earlier test's (empty) directory is cached for the whole process
+    streamlit.cache_resource.clear()
+    for _ in range(2):
+        app, _asked = run(tierCitywide=True)
+        assert app.get("deck_gl_json_chart") and "(tiers ranked citywide)" in captions(app)
+    assert sorted(fetched) == sorted(data)  # fetched by the first run only: the second replays the cached ranking

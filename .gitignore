@@ -1,6 +1,8 @@
 .venv/
 .venv
-DataFiles/
+DataFiles
+DataFiles/*
+!DataFiles/.exists
 __pycache__/
 .pytest_cache/
 .env

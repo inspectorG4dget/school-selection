@@ -108,7 +108,8 @@ def testParse(sample):
     assert speedCameras.parse("BROADWAY @ W 99TH ST") == {"direction": None, "streets": ["BROADWAY", "W 99TH ST"]}
     assert speedCameras.parse("PELHAM BAY PARK PARKING LOT") is None
     places = speedCameras.locations(sample)
-    assert len(places) >= 0.98 * len(sample) and sum(p["tickets"] for p in places) > 100_000
+    distinct = {(r["street_name"], r.get("intersecting_street", "")) for r in sample}  # a camera has a row in each period
+    assert len(places) >= 0.98 * len(distinct) and sum(p["tickets"] for p in places) > 100_000  # nearly every text readable
     twice = speedCameras.locations(sample + sample)  # the same texts in two periods: one place each, tickets added up
     assert [p["tickets"] for p in twice] == [2 * p["tickets"] for p in places]
     assert all(p["parsed"][0] is None or p["parsed"][0]["direction"] in speedCameras.BEARINGS for p in places)

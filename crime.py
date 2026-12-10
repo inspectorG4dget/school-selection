@@ -49,6 +49,11 @@ def index(locations):
     return shapely.STRtree([shapely.geometry.Point(lon, lat) for lat, lon, *_counts in locations])
 
 
+def most(counts):
+    """The most felonies and the most misdemeanors among count pairs (as from nearby), each at least 1: a bar scale's top."""
+    return [max(max((c[i] for c in counts), default=1), 1) for i in range(len(CATEGORIES))]
+
+
 def nearby(locations, tree, lat, lon, radius=RADIUS):
     """
     Felonies and misdemeanors reported within radius metres of a point.
