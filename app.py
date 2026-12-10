@@ -60,7 +60,7 @@ CAMERA_SIZE = 24  # icon pixels
 DISTRICT_COUNTIES = {**dict.fromkeys(range(1, 7), "MN"), **dict.fromkeys(range(7, 13), "BX"),  # school district -> borough
                      **dict.fromkeys([*range(13, 24), 32], "BK"), **dict.fromkeys(range(24, 31), "QN"), 31: "ST"}
 CRIME_COLORS = [[215, 25, 28], [250, 140, 0]]  # felonies red, misdemeanors orange (crime.CATEGORIES order)
-CRIME_BAR_SIZE = 120  # icon pixels; a full-height bar (the city's highest count) is half of it
+CRIME_BAR_SIZE = 120  # icon pixels; a full-height bar (the pool's highest count) is half of it
 DEFAULT_CRASH_MONTHS = 12
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
@@ -139,14 +139,19 @@ def svgIcon(shape):
     return {"url": f"data:image/svg+xml;charset=utf-8,{urllib.parse.quote(svg)}", "width": 64, "height": 64, "anchorY": 32}
 
 
+def legendKey(color, label):
+    """One coloured dot and its label in a colour key under the map."""
+    return f"<span style='color:rgb({','.join(map(str, color))})'>●</span> {label}"
+
+
 HOME_ICON = svgIcon(HOME_SHAPE)  # the searched address
 STOP_ICONS = {mode: svgIcon(shape) for mode, shape in STOP_SHAPES.items()}
 POLICE_ICON = svgIcon(POLICE_SHAPE)  # a precinct station house
 TIER_COLORS = [rampColor(TIER_RAMP, math.log(n) / math.log(TIER_COUNT))  # log spacing: widest colour gaps between the best tiers
                for n in range(1, TIER_COUNT + 1)]
-TIER_LEGEND = " ".join([f"<span style='color:rgb({r},{g},{b})'>●</span> Tier {n}{'+' if n == TIER_COUNT else ''}"  # map key
-                        for n, (r, g, b) in enumerate(TIER_COLORS, 1)]
-                       + [f"<span style='color:rgb({','.join(map(str, UNRANKED_COLOR))})'>●</span> Unranked"])
+TIER_LEGEND = " ".join([legendKey(c, f"Tier {n}{'+' if n == TIER_COUNT else ''}")  # map key
+                        for n, c in enumerate(TIER_COLORS, 1)]
+                       + [legendKey(UNRANKED_COLOR, "Unranked")])
 
 
 @st.cache_resource(show_spinner="Loading district and zone boundaries…")
@@ -215,14 +220,13 @@ def loadCrime(today):
     tree = crime.index(locations)
     places = {schoolSearch.mercatorToLatLon(s["x"], s["y"]) for s in loadDirectory()}  # directory points: no geocoding needed
     counts = [crime.nearby(locations, tree, lat, lon) for lat, lon in places]
-    most = [max(max(c[i] for c in counts), 1) for i in range(len(crime.CATEGORIES))]  # at least 1: no division by zero
-    return {"locations": locations, "tree": tree, "most": most}
+    return {"locations": locations, "tree": tree, "most": crime.most(counts)}
 
 
 @st.cache_resource(ttl="1d")
 def loadCrashMax(today, months):
     """The most pedestrian crashes at any one place citywide in the last months up to today: the top of the colour scale."""
-    return max((p["crashes"] for p in crashes.places(loadCrashes(today), months, today)), default=1)
+    return crashes.most(crashes.places(loadCrashes(today), months, today))
 
 
 @st.cache_resource(ttl="1d", show_spinner="Loading school bus data (the first time takes about a minute)…")
@@ -461,13 +465,20 @@ def parallel(function, items, progress=lambda _done: None):
     return answer
 
 
-def waitFor(function, text, container=st):
-    """Run function on a worker thread, showing the seconds waited after text in container, so a slow download looks alive."""
+def waitFor(function, text, container=st, status=lambda: ""):
+    """
+    Run function on a worker thread, showing the seconds waited after text in container, so a slow download looks alive.
+    :param function: function. run with no arguments; it must not call Streamlit elements (it has no script context)
+    :param text: str. what is being waited for
+    :param container: st container. where the wait is shown
+    :param status: function. returns more text to show after the seconds, read each second (e.g. the worker's progress)
+    :return: function's result
+    """
     slot, start = container.empty(), time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         future = pool.submit(function)
         while not concurrent.futures.wait([future], timeout=1).done:
-            slot.info(f"{text}… {time.monotonic() - start:.0f} s")
+            slot.info(f"{text}… {time.monotonic() - start:.0f} s{status()}")
     slot.empty()
     return future.result()
 
@@ -481,14 +492,18 @@ def locateSchool(school):
 def candidates(area, types, bands):
     """
     Schools of the selected types serving any selected grade, located inside the address's district or a neighbour.
-    :param area: dict. from findArea (its union shape bounds the search)
-    :param types: set of str. selected school type codes (see SCHOOL_TYPES)
-    :param bands: list of str. selected grade bands (keys of GRADE_BANDS)
-    :return: list of dict. directory records with lat, lon, gradeSet and partial (bands only partly served) added
+    :param area: dict or None. from findArea (its union shape bounds the search); None keeps every such school in the city,
+                 unlocated (no geocoding: enough for a citywide ranking)
+    :param types: set (or tuple) of str. selected school type codes (see SCHOOL_TYPES)
+    :param bands: list (or tuple) of str. selected grade bands (keys of GRADE_BANDS)
+    :return: list of dict. directory records with gradeSet added, and lat, lon and partial (bands only partly served) when
+             located in an area
     """
     codes = {c for b in bands for c in GRADE_BANDS[b]}
     answer = [{**s, "gradeSet": set(s["grades"].split(","))} for s in loadDirectory() if s["type"] in types]
     answer = [s for s in answer if s["gradeSet"] & codes]
+    if area is None:
+        return answer
     box = shapely.geometry.box(*area["union"].bounds).buffer(0.01)  # cheap pre-filter on directory points before geocoding
     answer = [s for s in answer if box.covers(shapely.geometry.Point(*reversed(schoolSearch.mercatorToLatLon(s["x"], s["y"]))))]
     for s, (lat, lon) in zip(answer, parallel(locateSchool, answer)):
@@ -496,18 +511,23 @@ def candidates(area, types, bands):
     return [s for s in answer if area["union"].covers(shapely.geometry.Point(s["lon"], s["lat"]))]
 
 
-def rankSchools(schools, year, bucket=0, byHeading=False):
+def rankSchools(schools, year, bucket=0, byHeading=False, progress=lambda _done, _total: None):
     """
     Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
-    :param schools: list of dict. candidate directory records (from candidates)
+    :param schools: list of dict. candidate directory records (from candidates): the pool ranked together
     :param year: int. Snapshot year
     :param bucket: float. bucket width on the 0-1 scale (see ranking.rankVectors); 0 ranks on exact values
     :param byHeading: bool. True ranks on each heading's average instead of every metric separately
-    :return: tuple (tabs: dict of tab code -> list of tiers, unranked: list of school dicts with "reasons" (list of str) added)
+    :param progress: function. called with the reports fetched so far and their total, after each one
+    :return: tuple (tabs: dict of tab code -> list of tiers (see ranking.rankTab),
+             unranked: list of school dicts with "reasons" (list of str) added)
     """
     index, definitions, upcoming = loadSnapshotMeta(year)
     reports = [(s, row) for s in schools for row in index.get(s["locationCode"], [])]
-    datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]), reports)
+    datas = parallel(lambda pair: snapshot.fetch(year, pair[1]["dbn"], pair[1]["report_type"]),
+                     reports,
+                     lambda done: progress(done, len(reports)),
+                     )
     entries = {}
     reasons = {s["locationCode"]: [noSnapshotReason(s, year, upcoming)] for s in schools if s["locationCode"] not in index}
     for (s, row), data in zip(reports, datas):
@@ -530,6 +550,23 @@ def rankSchools(schools, year, bucket=0, byHeading=False):
     return tabs, [{**s, "reasons": list(dict.fromkeys(reasons[s["locationCode"]]))}  # dict.fromkeys: drop repeats, keep order
                   for s in schools
                   if s["locationCode"] in reasons and s["locationCode"] not in ranked]  # a K-8 may rank in one tab only
+
+
+@st.cache_resource(ttl="1d", show_spinner=False)  # run by waitFor, on a thread without a script context: no Streamlit elements
+def loadCityRanking(year, types, bands, bucket, byHeading, _progress=lambda _done, _total: None):
+    """
+    Every school in the city of the types and grade bands, ranked together as by rankSchools; kept for the day, so a
+    search only cuts it down to its area (see ranking.areaTiers). Not to be changed: it is shared by every session. Must
+    not call Streamlit elements, whose cached replay would fail; progress goes out through _progress as plain data.
+    :param year: int. Snapshot year
+    :param types: tuple of str. selected school type codes, sorted (hashable, for the cache)
+    :param bands: tuple of str. selected grade bands
+    :param bucket: float. see rankSchools
+    :param byHeading: bool. see rankSchools
+    :param _progress: function. see rankSchools (left out of the cache key)
+    :return: tuple, as from rankSchools
+    """
+    return rankSchools(candidates(None, types, bands), year, bucket, byHeading, _progress)
 
 
 def noSnapshotReason(school, year, upcoming):
@@ -725,13 +762,14 @@ def findSchoolBox(tab, schools):
                         )
 
 
-def tooltipFields(school, entries, headline):
+def tooltipFields(school, entries, headline, pool=""):
     """
     Plain-text hover fields for a school's map point. Streamlit HTML-escapes values substituted into the tooltip
     template, so all markup lives in TOOLTIP_HTML and these fields carry text only, lines separated by newlines.
     :param school: dict. directory record (with partial bands)
     :param entries: list of dict. the school's ranked entries, one per tab
     :param headline: set of str. metric keys to list under each tab
+    :param pool: str. after each tier number: " citywide" for citywide tiers, "" for the area's
     :return: dict with name (title line) and body (newline-separated details, tiers and headline metrics)
     """
     lines = [schoolDetails(school)]
@@ -739,7 +777,7 @@ def tooltipFields(school, entries, headline):
         lines.append(f"⚠️ Serves: {', '.join(gradeLabel(g) for g in school['grades'].split(','))}")
     lines += school["bus"] + school["constituents"] + school["classSize"]
     for e in entries:
-        lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']} · {e['row']['dbn']} · {e['badge']:.0%} above city")
+        lines.append(f"▸ {snapshot.TAB_NAMES[e['tab']]} tier {e['tier']}{pool} · {e['row']['dbn']} · {e['badge']:.0%} above city")
         lines += [f"{shortLabel(m['key'], m['label'])}: {formatValue(m['key'], e['values'][m['key']])}"
                   for m in e["metrics"] if m["key"] in headline]
     lines += [] if entries else ["Unranked (no Snapshot data)"]
@@ -747,11 +785,26 @@ def tooltipFields(school, entries, headline):
 
 
 def bestTier(school, entriesBySchool):
-    """The school's best tier across its tabs, or None if it is unranked."""
-    return min((e["tier"] for e in entriesBySchool.get(school["locationCode"], [])), default=None)
+    """The rank (see ranking.areaTiers) of the school's best tier across its tabs, or None if it is unranked."""
+    return min((e["rank"] for e in entriesBySchool.get(school["locationCode"], [])), default=None)
 
 
-def mapPoint(schools, entriesBySchool, headline, kind):
+def tierLegend(tiers, pool=""):
+    """
+    Colour key of the map's school dots: TIER_LEGEND for the area's own tiers, else the tab's citywide tier numbers in
+    their colours (by rank in the area; the last colour also covers the deeper tiers).
+    :param tiers: list of tiers. the selected tab's, from ranking.areaTiers
+    :param pool: str. " citywide" for citywide tiers, "" for the area's
+    :return: str. the key's HTML
+    """
+    if not pool:
+        return TIER_LEGEND
+    keys = [legendKey(TIER_COLORS[k], f"Tier {t[0]['tier']}{'+' if k == TIER_COUNT - 1 and len(tiers) > TIER_COUNT else ''}")
+            for k, t in enumerate(tiers[:TIER_COUNT])]
+    return " ".join(keys + [legendKey(UNRANKED_COLOR, "Unranked"), f"(tiers ranked{pool})"])
+
+
+def mapPoint(schools, entriesBySchool, headline, kind, pool=""):
     """
     One map point for the schools at one location: coloured by the best tier among them, selecting that school when
     clicked, and with a tooltip listing every school there, best first, separated by rules.
@@ -759,12 +812,13 @@ def mapPoint(schools, entriesBySchool, headline, kind):
     :param entriesBySchool: dict. location code -> the school's ranked entries (in the selected tab only)
     :param headline: set of str. metric keys to list in the tooltip
     :param kind: str. what the schools are, plural (e.g. "elementary schools"), for the tooltip title of a shared point
+    :param pool: str. see tooltipFields
     :return: dict. the point's code, lat, lon, color, name and body
     """
-    tiers = {s["locationCode"]: bestTier(s, entriesBySchool) for s in schools}
+    tiers = {s["locationCode"]: bestTier(s, entriesBySchool) for s in schools}  # ranks: colour indices
     schools = sorted(schools, key=lambda s: tiers[s["locationCode"]] if tiers[s["locationCode"]] is not None else math.inf)
     tier = tiers[schools[0]["locationCode"]]
-    fields = [tooltipFields(s, entriesBySchool.get(s["locationCode"], []), headline) for s in schools]
+    fields = [tooltipFields(s, entriesBySchool.get(s["locationCode"], []), headline, pool) for s in schools]
     answer = {"code": schools[0]["locationCode"], "lat": schools[0]["lat"], "lon": schools[0]["lon"], **fields[0],
               "color": TIER_COLORS[min(tier, len(TIER_COLORS)) - 1] if tier is not None else UNRANKED_COLOR}
     if len(fields) == 1:
@@ -906,21 +960,22 @@ def countLegend(most, glyph, text):
                      for n in keyCounts] + [text])
 
 
-def crashLayers(months, area):
+def crashLayers(months, area, citywide=True):
     """
     Map layer of the places in the area where vehicles hit pedestrians in the last months, as skull-and-crossbones icons
-    coloured by the place's crash count against the city's highest count (orange: one crash, black: the city's worst place),
+    coloured by the place's crash count against the pool's highest count (orange: one crash, black: the pool's worst place),
     with the colour key to show under the map.
     :param months: int or None. months of history to show; None hides the layer
     :param area: shapely geometry. the searched district, plus its neighbours when they are shown
+    :param citywide: bool. True compares against every place in the city, False against the area's places only
     :return: (list of pdk.Layer, str). the layers and the colour key's HTML; none and "" when hidden or not loaded
     """
     if months is None:
         return [], ""
     today = datetime.date.today()
     try:
-        most = loadCrashMax(today, months)
         places = crashes.places(loadCrashes(today), months, today, area)
+        most = loadCrashMax(today, months) if citywide else crashes.most(places)
     except requests.RequestException as e:  # NYC Open Data is often briefly unavailable; the rest of the map still works
         st.warning(f"Couldn't load pedestrian crash data: {e}")
         return [], ""
@@ -929,7 +984,8 @@ def crashLayers(months, area):
                "body": f"{p['crashes']} pedestrian crash{'es' if p['crashes'] > 1 else ''} in {months} months\n"
                        f"{p['injured']} injured · {p['killed']} killed\nLatest: {p['last']}"}
               for p in places]
-    legend = countLegend(most, "☠", f"pedestrian crashes at a place in {months} months (city's highest: {most})")
+    legend = countLegend(most, "☠", f"pedestrian crashes at a place in {months} months"
+                                    f" ({'city' if citywide else 'area'}'s highest: {most})")
     return [pdk.Layer("IconLayer",
                       points,
                       id = "crashes",
@@ -1075,21 +1131,22 @@ def crimeDates(today):
 def crimeBars(counts, most):
     """
     Markup of a felony bar and a misdemeanor bar standing right of the centre of a 24×24 box (where the school's dot is),
-    each as tall as its count against the city's highest, which fills the box's top half; for svgIcon.
+    each as tall as its count against the pool's highest (most), which fills the box's top half; for svgIcon.
     """
     return "".join(f"<rect x='{x}' y='{12 - h:.2f}' width='3' height='{h:.2f}' fill='rgb({','.join(map(str, color))})'"
                    " stroke='white' stroke-width='0.4'/>"
                    for x, color, h in zip([13.5, 17], CRIME_COLORS, [12 * n / m for n, m in zip(counts, most)]))
 
 
-def crimeLayers(show, points, dates):
+def crimeLayers(show, points, dates, citywide=True):
     """
     Map layer of a felony bar (red) and a misdemeanor bar (orange) beside each school on the map, as tall as the crimes
-    reported within crime.RADIUS in the data's dates against the most near any school in the city, with the key to show under
-    the map.
+    reported within crime.RADIUS in the data's dates against the most near any school in the pool (the city, or the schools
+    on the map), with the key to show under the map.
     :param show: bool. draw the bars
     :param points: list of dict. the schools' map points (lat, lon, name), one per address
     :param dates: str. the data's report dates, from crimeDates
+    :param citywide: bool. True compares against every school in the directory, False against the points only
     :return: (list of pdk.Layer, str). the layers and the key's HTML; none and "" when hidden or not loaded
     """
     if not show:
@@ -1099,15 +1156,15 @@ def crimeLayers(show, points, dates):
     except requests.RequestException as e:  # NYC Open Data is often briefly unavailable; the rest of the map still works
         st.warning(f"Couldn't load NYPD crime data: {e}")
         return [], ""
-    bars = []
-    for p in points:
-        counts = crime.nearby(data["locations"], data["tree"], p["lat"], p["lon"])
-        bars.append({"lat": p["lat"], "lon": p["lon"], "name": p["name"], "icon": svgIcon(crimeBars(counts, data["most"])),
-                     "body": f"Reported within {crime.RADIUS} m:\n{counts[0]} felonies · {counts[1]} misdemeanors"})
+    counts = [crime.nearby(data["locations"], data["tree"], p["lat"], p["lon"]) for p in points]
+    most = data["most"] if citywide else crime.most(counts)
+    bars = [{"lat": p["lat"], "lon": p["lon"], "name": p["name"], "icon": svgIcon(crimeBars(c, most)),
+             "body": f"Reported within {crime.RADIUS} m:\n{c[0]} felonies · {c[1]} misdemeanors"}
+            for p, c in zip(points, counts)]
     legend = (" ".join(f"<span style='color:rgb({','.join(map(str, c))})'>▮</span> {label}"
                        for c, label in zip(CRIME_COLORS, ["felonies", "misdemeanors"]))
-              + f" reported within {crime.RADIUS} m of a school, {dates}; a full bar is the most near any school in the city"
-              f" ({data['most'][0]} felonies, {data['most'][1]} misdemeanors)")
+              + f" reported within {crime.RADIUS} m of a school, {dates}; a full bar is the most near any school"
+              f" {'in the city' if citywide else 'on the map'} ({most[0]} felonies, {most[1]} misdemeanors)")
     return [pdk.Layer("IconLayer",
                       bars,
                       id = "crimes",
@@ -1235,6 +1292,31 @@ def searchPage():
                                             persist_state = "session",
                                             disabled = not showSpeedCameras,
                                             ) and showSpeedCameras
+            crimeCitywide = st.toggle("Compare crimes citywide",
+                                      value = True,
+                                      help = "Scale the crime bars to the most near any school in the city, not just the"
+                                             " schools on the map (needs Crimes Reported on)",
+                                      key = "crimeCitywide",
+                                      persist_state = "session",
+                                      disabled = not showCrimes,
+                                      )
+            crashCitywide = st.toggle("Compare pedestrian crashes citywide",
+                                      value = True,
+                                      help = "Colour crash places against the city's worst place, not just the searched area's"
+                                             " (needs Show pedestrian crashes on)",
+                                      key = "crashCitywide",
+                                      persist_state = "session",
+                                      disabled = crashMonths is None,
+                                      )
+            tierPool = " citywide" if st.toggle("Rank schools citywide",
+                                                value = False,
+                                                help = "Rank each tab against every school of the selected types and grades in"
+                                                       " the city, not just the searched area; the area's schools keep their"
+                                                       " citywide tier numbers. The first time downloads every school's"
+                                                       " Snapshot in the city, which takes several minutes",
+                                                key = "tierCitywide",
+                                                persist_state = "session",
+                                                ) else ""  # after each tier number
 
     myLocation = st.session_state.get("myLocation")  # set by the locate button's callback, before this rerun
     search, locate = st.columns([6, 1], vertical_alignment="center")
@@ -1276,11 +1358,18 @@ def searchPage():
             s["constituents"] = constituentLines(s, bands, counts)  # students and teachers, on the cards and the map
             s["classSize"] = classSizeLines(s, bands, sizes)  # plain text, for the map tooltip
             s["classSizeHtml"] = classSizeLines(s, bands, sizes, markup=True)  # for the cards
-        tabs, unranked = rankSchools(schools, year, bucket / 100, byHeading)
-    for tab, tiers in tabs.items():
-        for n, tier in enumerate(tiers, 1):
-            for e in tier:
-                e["tier"] = n
+        if not tierPool:
+            ranked = rankSchools(schools, year, bucket / 100, byHeading)
+        else:
+            fetched = {}  # done and total Snapshots fetched; written by the worker, read by waitFor each second
+            ranked = waitFor(lambda: loadCityRanking(year, tuple(sorted(types)), tuple(bands), bucket / 100, byHeading,
+                                                     lambda done, total: fetched.update(done=done, total=total),
+                                                     ),
+                             "Ranking schools citywide (the first time downloads every school's Snapshot in the city, which"
+                             " takes several minutes)",
+                             status = lambda: f" · {fetched['done']:,} / {fetched['total']:,} Snapshots" if fetched else "",
+                             )
+        tabs, unranked = ranking.areaTiers(*ranked, schools)
 
     definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
     with headlineSlot:
@@ -1314,15 +1403,15 @@ def searchPage():
     active = tabCodes[labels.index(activeTabLabel(labels))] if labels else None  # the map shows only this tab's schools
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
-    crashMarkers, crashLegend = crashLayers(crashMonths, area["union"])
+    crashMarkers, crashLegend = crashLayers(crashMonths, area["union"], crashCitywide)
     cameraMarkers, cameraLegend, missingCameras = speedCameraLayers(showSpeedCameras, speedCameraCitywide, area)
     mapLayers += (transitLayers(modes, area["union"], location, shown) + crashMarkers + cameraMarkers  # under the schools
                   + policeLayers(showPolice, area["union"], location))
     byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
     for s in shown:
         byPlace.setdefault((s["lat"], s["lon"]), []).append(s)
-    points = [mapPoint(group, tabEntries, set(headline), SCHOOL_KINDS[active]) for group in byPlace.values()]
-    crimeMarkers, crimeLegend = crimeLayers(showCrimes, points, crimeDateText)
+    points = [mapPoint(group, tabEntries, set(headline), SCHOOL_KINDS[active], tierPool) for group in byPlace.values()]
+    crimeMarkers, crimeLegend = crimeLayers(showCrimes, points, crimeDateText, crimeCitywide)
     mapLayers += crimeMarkers  # under the schools' dots
     mapLayers += [pdk.Layer("ScatterplotLayer",
                             points,
@@ -1351,7 +1440,7 @@ def searchPage():
     clicked = event.selection.objects.get("schools", [])
     selected = clicked[0]["code"] if clicked else None
     neighborText = f"neighbours {sorted(area['neighbors'])}" if area["neighbors"] else "neighbouring districts excluded"
-    st.caption(TIER_LEGEND, unsafe_allow_html=True)
+    st.caption(tierLegend(tabs.get(active, []), tierPool), unsafe_allow_html=True)
     for legend in (crashLegend, cameraLegend, crimeLegend):
         if legend:
             st.caption(legend, unsafe_allow_html=True)
@@ -1386,12 +1475,16 @@ def searchPage():
                                         help = f"Compare at most {len(COMPARE_COLORS)} schools" if tooMany else None,
                                         ):
                 compareDialog(chosen)
-            for n, tier in enumerate(tabs[tab], 1):
+            for tier in tabs[tab]:
                 shown = [e for e in tier if found is None or e["school"]["locationCode"] == found]
                 if not shown:
                     continue
-                isOpen = n == 1 or found is not None or any(e["school"]["locationCode"] == selected for e in tier)
-                with st.expander(f"Tier {n}: {len(tier)} schools", expanded=isOpen, key=f"{tab}-{n}-{selected}-{found}"):
+                n = tier[0]["tier"]  # citywide tiers can start deep and skip numbers
+                isOpen = tier[0]["rank"] == 1 or found is not None or any(e["school"]["locationCode"] == selected for e in tier)
+                with st.expander(f"Tier {n}{tierPool}: {len(tier)} schools",
+                                 expanded = isOpen,
+                                 key = f"{tab}-{n}-{selected}-{found}",
+                                 ):
                     with st.container(height=TIER_HEIGHT if len(shown) > 1 else "content"):
                         for e in shown:
                             renderCard(e, year)

@@ -16,9 +16,8 @@ BOX = (-73.96, 40.66, -73.92, 40.68)  # lon/lat box around Crown Heights, Brookl
 CENTRE = (40.6688, -73.9396)  # 280 Albany Ave, inside BOX with more than crime.RADIUS to spare on every side
 
 
-@pytest.fixture(scope="module")
-def sample(tmp_path_factory):
-    """Grouped rows (latitude, longitude, law_cat_cd, n) of this year's felonies and misdemeanors inside BOX."""
+def sampleRows(tmp_path_factory):
+    """Grouped rows (latitude, longitude, law_cat_cd, n) of this year's felonies and misdemeanors inside BOX; for test_app too."""
     infilepath = os.path.join(TEST_DATA, "nypd-complaints.json")
     if not os.path.exists(infilepath):
         realDb, db.DBPATH = db.DBPATH, str(tmp_path_factory.mktemp("crime") / "fetch.db")  # retrying fetch, rows kept as-is
@@ -35,6 +34,12 @@ def sample(tmp_path_factory):
             json.dump(rows, outfile)
     with open(infilepath) as infile:
         return json.load(infile)
+
+
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    """Grouped rows (latitude, longitude, law_cat_cd, n) of this year's felonies and misdemeanors, from sampleRows."""
+    return sampleRows(tmp_path_factory)
 
 
 def testToPoints(sample):
@@ -55,6 +60,16 @@ def testNearby(sample):
     small, large = crime.nearby(locations, tree, *CENTRE, 100), crime.nearby(locations, tree, *CENTRE)
     assert all(s <= n for s, n in zip(small, large)) and large[0] > 0
     assert crime.nearby(locations, tree, 40.5, -74.25) == [0, 0]  # southern Staten Island, far from the sample
+
+
+def testMost(sample):
+    """The top of the bar scale is the most of each category over the given points, at least 1 each."""
+    locations = crime.toPoints(sample)
+    tree = crime.index(locations)
+    counts = [crime.nearby(locations, tree, lat, lon) for lat, lon in [CENTRE, (40.665, -73.95), (40.675, -73.93)]]
+    assert crime.most(counts) == [max(c[0] for c in counts), max(c[1] for c in counts)] and crime.most(counts)[0] > 1
+    assert crime.most(counts[:1]) == counts[0]  # a smaller pool: its own most
+    assert crime.most([]) == crime.most([[0, 0]]) == [1, 1]  # no school, or no crime near any: no division by zero
 
 
 def testReportDates(monkeypatch, tmp_path):

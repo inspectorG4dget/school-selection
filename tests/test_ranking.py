@@ -1,5 +1,50 @@
-"""Unit tests for ranking: non-dominated sorting, imputation, the city badge and per-tab ranking."""
+"""
+Unit tests for ranking: non-dominated sorting, imputation, the city badge, per-tab ranking and cutting a citywide ranking
+down to an area, the last on real elementary Snapshots from two districts fetched once and kept in DataFiles/testData/.
+"""
+import json
+import os
+
+import pytest
+
+import db
 import ranking
+import snapshot
+
+TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")
+SAMPLE_YEAR = 2024  # Snapshot year of the sample
+DISTRICTS = ("01", "17")  # the sample's districts (DBN prefixes); 17 plays the searched area, both together the city
+PER_DISTRICT = 10  # elementary schools per district in the sample
+COARSE = {"bucket": 0.05, "byHeading": True}  # ranking settings under which the sample's two pools tier differently
+
+
+def sampleSnapshots(tmp_path_factory):
+    """The ES metric definitions and the Snapshots ({dbn, data}) of PER_DISTRICT elementary schools in each of DISTRICTS."""
+    infilepath = os.path.join(TEST_DATA, f"snapshots-es-{SAMPLE_YEAR}.json")
+    if not os.path.exists(infilepath):
+        realDb, db.DBPATH = db.DBPATH, str(tmp_path_factory.mktemp("snapshots") / "fetch.db")  # retrying fetches, data as-is
+        rows = sorted((r for r in snapshot.schoolIndex(SAMPLE_YEAR) if r["school_type"] == "Elementary"), key=lambda r: r["dbn"])
+        rows = [r for d in DISTRICTS for r in [r for r in rows if r["dbn"].startswith(d)][:PER_DISTRICT]]
+        sampled = {"definitions": snapshot.metricDefinitions(SAMPLE_YEAR)["ES"],
+                   "reports": [{"dbn": r["dbn"], "data": snapshot.fetch(SAMPLE_YEAR, r["dbn"], r["report_type"])} for r in rows]}
+        db.DBPATH = realDb
+        os.makedirs(TEST_DATA, exist_ok=True)
+        with open(infilepath, "w") as outfile:
+            json.dump(sampled, outfile)
+    with open(infilepath) as infile:
+        return json.load(infile)
+
+
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory):
+    """The sample's ES metric definitions and Snapshots, from sampleSnapshots (also used by test_app)."""
+    return sampleSnapshots(tmp_path_factory)
+
+
+def entries(reports):
+    """Fresh ES entries of reports, each with its school's directory-like record (location code = the DBN without district)."""
+    return [{"school": {"locationCode": r["dbn"][2:], "dbn": r["dbn"]}, "row": {"dbn": r["dbn"]}, "data": r["data"], "tab": "ES"}
+            for r in reports]
 
 
 def testNonDominatedSortFronts():
@@ -41,6 +86,7 @@ def testRankTab():
     assert [[e["data"]["v1"] for e in tier] for tier in tiers] == [["90%", "40%"], ["30%"]]
     assert unranked == [entries[3]]
     assert tiers[0][0]["badge"] == 1 and tiers[0][1]["badge"] == 0
+    assert [[e["tier"] for e in tier] for tier in tiers] == [[1, 1], [2]] and "tier" not in unranked[0]
 
 
 def testIsScore():
@@ -73,3 +119,43 @@ def testRankTabBucketsMergeTiers():
     entries = [{"data": {"v1": "90%", "c1": "50%"}}, {"data": {"v1": "88%", "c1": "50%"}}]
     assert [len(t) for t in ranking.rankTab(entries, defs)[0]] == [1, 1]
     assert [len(t) for t in ranking.rankTab(entries, defs, bucket=0.05)[0]] == [2]
+
+
+def tierPairs(tiers):
+    """(DBN, tier number) of every entry, tier by tier."""
+    return [[(e["row"]["dbn"], e["tier"]) for e in tier] for tier in tiers]
+
+
+def testAreaTiersDistrictPool(sample):
+    """Ranked over the area alone, the area keeps every school, its tier numbers 1, 2, ... and ranks equal to them."""
+    area = [r for r in sample["reports"] if r["dbn"].startswith(DISTRICTS[1])]
+    tiers, _rest = ranking.rankTab(entries(area), sample["definitions"])
+    schools = [e["school"] for tier in tiers for e in tier]
+    tabs, _unranked = ranking.areaTiers({"ES": tiers}, [], schools)
+    assert tierPairs(tabs["ES"]) == tierPairs(tiers)
+    assert [tier[0]["tier"] for tier in tabs["ES"]] == [tier[0]["rank"] for tier in tabs["ES"]] == list(range(1, len(tiers) + 1))
+
+
+def testAreaTiersCityPool(sample):
+    """
+    Ranked over the city (both districts) and cut down to the area, the area's schools keep their citywide tier numbers,
+    with gaps, ranked 1, 2, ... in the area; the cached ranking isn't changed, and each entry points to the area's record.
+    """
+    cityTiers, _rest = ranking.rankTab(entries(sample["reports"]), sample["definitions"], **COARSE)
+    cityTier = {e["row"]["dbn"]: e["tier"] for tier in cityTiers for e in tier}
+    area = [r for r in sample["reports"] if r["dbn"].startswith(DISTRICTS[1])]
+    districtTier = {e["row"]["dbn"]: e["tier"]
+                    for tier in ranking.rankTab(entries(area), sample["definitions"], **COARSE)[0] for e in tier}
+    schools = [{"locationCode": r["dbn"][2:], "located": True} for r in area]
+    outside = {"locationCode": "X999", "reasons": ["not here"]}
+    unranked = [{"locationCode": schools[0]["locationCode"], "reasons": ["why"]}, outside]
+    tabs, found = ranking.areaTiers({"ES": cityTiers}, unranked, schools)
+    shown = [e for tier in tabs["ES"] for e in tier]
+    assert {e["row"]["dbn"] for e in shown} == set(districtTier)  # every area school, no other
+    assert all(e["tier"] == cityTier[e["row"]["dbn"]] for e in shown)
+    assert [tier[0]["rank"] for tier in tabs["ES"]] == list(range(1, len(tabs["ES"]) + 1))
+    assert all(len({e["tier"] for e in tier}) == 1 for tier in tabs["ES"])
+    assert districtTier["17K191"] == 1 < cityTier["17K191"]  # first in its district, but not in the city
+    assert all(e["school"]["located"] for e in shown)  # the area's own records
+    assert not any("rank" in e for tier in cityTiers for e in tier)  # the citywide ranking is left as it was
+    assert found == [{**schools[0], "reasons": ["why"]}]
