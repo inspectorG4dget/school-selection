@@ -1,9 +1,5 @@
 """Crimes reported to the NYPD this year (NYPD Complaint Data, year to date): felonies and misdemeanors near a point."""
 import json
-import math
-
-import shapely
-import shapely.geometry
 
 import db
 import geometry
@@ -46,7 +42,7 @@ def reportDates(today):
 
 def index(locations):
     """STRtree over the locations' (lon, lat) points, for nearby."""
-    return shapely.STRtree([shapely.geometry.Point(lon, lat) for lat, lon, *_counts in locations])
+    return geometry.index(locations)
 
 
 def most(counts):
@@ -64,7 +60,5 @@ def nearby(locations, tree, lat, lon, radius=RADIUS):
     :param radius: float. metres
     :return: [int, int]. felonies, misdemeanors
     """
-    reach = radius / geometry.METERS_PER_DEGREE / math.cos(math.radians(lat))  # degrees of longitude, wider than of latitude
-    hits = [locations[i] for i in tree.query(shapely.geometry.Point(lon, lat).buffer(reach))
-            if geometry.meters(lat, lon, locations[i][0], locations[i][1]) <= radius]
+    hits = [locations[i] for i in geometry.near(locations, tree, lat, lon, radius)]
     return [sum(h[2] for h in hits), sum(h[3] for h in hits)]

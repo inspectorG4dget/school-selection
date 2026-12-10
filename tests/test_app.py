@@ -335,3 +335,79 @@ def testTierSearchRestarts(tierRun):
     assert stale.returncode == -signal.SIGTERM and stale.stdout.closed
     assert app.session_state["tierSearch"]["signature"] != signature and app.session_state["tierSearch"]["process"] is not stale
     app.session_state["tierSearch"]["process"].wait(60)
+
+
+SORT_KEYS = ["school", "teachers", "enrollment", "classSize", "transit", "yellowBus", "police", "speedCameras", "crashes",
+             "felonies", "misdemeanors"]  # the Sort Order cards, in their default order
+
+
+def tierSizes(app):
+    """The number of schools in each tier expander, best first."""
+    return [int(e.label.split(": ")[1].split()[0]) for e in app.expander if e.label.startswith("Tier ")]
+
+
+def testSortCards(tierRun):
+    """
+    The cards start in their default order with only School metrics checked, locked higher-is-better; ▲/▼ move a card,
+    disabled at the ends; checking a card opens its direction (and, for counts, bucket) controls.
+    """
+    app = tierRun(suggestTiers=False)
+    assert app.session_state["sortCards"] == SORT_KEYS
+    assert app.checkbox(key="sortUse-school").value and app.checkbox(key="sortUse-school").disabled
+    assert app.segmented_control(key="sortHigher-school").value and app.segmented_control(key="sortHigher-school").disabled
+    assert app.button(key="sortUp-school").disabled and app.button(key="sortDown-misdemeanors").disabled
+    assert [s.key for s in app.segmented_control] == ["sortHigher-school"]  # unchecked cards are collapsed
+    app.button(key="sortDown-school").click().run()
+    assert app.session_state["sortCards"][:2] == ["teachers", "school"] and not app.button(key="sortUp-school").disabled
+    app.checkbox(key="sortUse-crashes").check().run()
+    assert not app.segmented_control(key="sortHigher-crashes").value and app.slider(key="sortBucket-crashes").value == 0
+    assert not [s for s in app.slider if s.key == "sortBucket-teachers"]  # only counts have buckets
+    assert not app.exception
+
+
+def testSortMetricFails(tierRun):
+    """A checked metric whose data couldn't be loaded (the stubbed staff report) is left out and says so; tiers are unchanged."""
+    before = tierSizes(tierRun(suggestTiers=False))
+    app = tierRun(suggestTiers=False, **{"sortUse-teachers": True})
+    assert "couldn't load, not used" in [c.value for c in app.sidebar.caption]
+    assert tierSizes(app) == before and not app.exception
+
+
+def testSortCameras(tierRun):
+    """
+    Ranking on speed cameras builds the area's borough's cameras even with the layer off, then adds them as a dimension, which
+    can only grow the 18-school Tier 1 (fewer schools dominate others); each card counts its cameras within crime.RADIUS, and
+    the Tier 1 search keeps the order.
+    """
+    assert tierSizes(tierRun(suggestTiers=False))[0] == 18
+    app = tierRun(**{"sortUse-speedCameras": True})
+    assert db.get(f"speedCameras:ST:{speedCameras.version(DATASET)}") is not None and not layer(app, "speedCameras")
+    assert tierSizes(app)[0] > 18 and sum(tierSizes(app)) == 20
+    assert any(f"speed cameras within {crime.RADIUS} m" in c.value for c in app.caption)
+    assert ("speedCameras", True, 0) in app.session_state["tierSearch"]["signature"][-2]
+    assert "couldn't load, not used" not in [c.value for c in app.sidebar.caption] and not app.exception
+
+
+def testCitySortValues(run, monkeypatch, tmp_path_factory):
+    """
+    Ranked citywide on felonies too, every school in the city (test_ranking's sample, at a directory point in Crown Heights,
+    amid the real crime sample) is measured once from its directory point, and the ranking runs on them.
+    """
+    data = {r["dbn"]: r["data"] for r in test_ranking.sampleSnapshots(tmp_path_factory)["reports"]}
+    monkeypatch.setattr(schoolSearch, "schools", lambda: [{"locationCode": dbn[2:], "name": dbn, "type": "DOE",
+                                                           "grades": "01,02,03,04,05", "x": -8230000, "y": 4965000}
+                                                          for dbn in data])  # directory points in Brooklyn
+    monkeypatch.setattr(snapshot, "latestYear", lambda: test_ranking.SAMPLE_YEAR)
+    monkeypatch.setattr(snapshot, "fetch", lambda _year, dbn, _reportType, **_kwargs: data[dbn])
+    locations = crime.toPoints(test_crime.sampleRows(tmp_path_factory))
+    monkeypatch.setattr(crime, "points", lambda _today: locations)
+    streamlit.cache_data.clear()  # an earlier test's (empty) directory is cached for the whole process
+    streamlit.cache_resource.clear()
+    measured = []
+    realNearby = crime.nearby
+    monkeypatch.setattr(crime, "nearby", lambda *args, **kwargs: measured.append(args[2:4]) or realNearby(*args, **kwargs))
+    app, _asked = run(tierCitywide=True, **{"sortUse-felonies": True})
+    point = schoolSearch.mercatorToLatLon(-8230000, 4965000)
+    assert measured.count(point) == len(data) + 1  # one more: loadCrime's bar scale, over the directory's one place
+    assert realNearby(locations, crime.index(locations), *point)[0] > 0
+    assert "(tiers ranked citywide)" in captions(app) and not app.exception

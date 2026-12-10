@@ -102,6 +102,18 @@ def averages(rows, codes):
     return sorted(((p, s / c, c) for p, (s, c) in totals.items()), key=lambda t: -t[2])
 
 
+def generalAverage(rows, codes):
+    """
+    Average class size over a school's classes in the given grades (as averages), every class weighing the same, leaving
+    out the special (SC) classes, which are capped small by law and would make a school's other classes look smaller.
+    :param rows: list of [grade code or band, program, students, classes]. one school's rows, from parseWorkbook
+    :param codes: set of str. grade codes (0K, 01, ...)
+    :return: float, or None when no class but special ones matches
+    """
+    found = [(a, c) for p, a, c in averages(rows, codes) if not p.startswith("SC")]
+    return sum(a * c for a, c in found) / sum(c for _a, c in found) if found else None
+
+
 def latest(today):
     """
     The newest school-level class size report. The reports page is re-read once a day; each workbook is downloaded and

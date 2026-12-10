@@ -7,6 +7,8 @@ import snapshot
 
 MAX_MISSING = 0.2  # a metric missing for more than this share of a tab's schools is dropped from that tab's ranking
 MAX_BUCKET = 25  # widest bucket, in percentage points, offered by the app and tried by smallerTier
+SCHOOL = "school"  # the sort order's key for the Snapshot metrics, whose tie-break is the badge
+DEFAULT_ORDER = ((SCHOOL, True, 0),)  # sort order (key, higher is better, bucket) of the Snapshot metrics alone
 
 
 def dominates(a, b):
@@ -73,21 +75,31 @@ def rankVectors(filled, metricDefs, bucket=0, byHeading=False):
     return answer
 
 
+def countKey(value, bucket=0, higher=True):
+    """A sort metric's value, floored into buckets of `bucket` (0 keeps it exact) and negated unless higher is better."""
+    value = value // bucket if bucket else value
+    return value if higher else -value
+
+
 def aboveCityShare(values, metricDefs):
     """Share of metrics with a published city average on which the school beats it; None if there is no such metric."""
     pairs = [(values[m["key"]], m["city"]) for m in metricDefs if values[m["key"]] is not None and m["city"] is not None]
     return sum(v > c for v, c in pairs) / len(pairs) if pairs else None  # would divide by zero -> "Unranked"
 
 
-def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=False):
+def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=False, order=DEFAULT_ORDER):
     """
-    Rank one tab's schools into tiers. Each entry gains values, city, badge and (if ranked) filled/imputed keys.
-    :param entries: list of dict. each has "data" (Snapshot varname -> value string)
+    Rank one tab's schools into tiers. Each entry gains values, city, badge and (if ranked) filled/imputed keys. Every
+    other metric of the order adds a dimension to the Pareto sort, and the order sorts each tier like a spreadsheet.
+    :param entries: list of dict. each has "data" (Snapshot varname -> value string) and, when the order has other
+                    metrics than SCHOOL, "extra" (their key -> number or None)
     :param metricDefs: list of dict. the tab's metric definitions (key, label, cityKey, heading)
-    :param maxMissing: float. see impute
+    :param maxMissing: float. see impute; also drops other metrics missing too often
     :param bucket: float. see rankVectors
     :param byHeading: bool. see rankVectors
-    :return: tuple (tiers: list of list of entry sorted by badge, each entry with its tier number (1 = best) added,
+    :param order: sequence of (str, bool, int). (metric key, higher is better, bucket in counts as for countKey), sort
+                  keys first; SCHOOL stands for the Snapshot metrics, which are always ranked, and sorts by badge
+    :return: tuple (tiers: list of list of entry sorted by order, each entry with its tier number (1 = best) added,
              unranked: list of entry)
     """
     for e in entries:
@@ -98,11 +110,21 @@ def rankTab(entries, metricDefs, maxMissing=MAX_MISSING, bucket=0, byHeading=Fal
     ranked = [e for e in entries if e["badge"] is not None]
     if not ranked:
         return [], entries
-    _kept, filled, imputed = impute([e["values"] for e in ranked], [m["key"] for m in metricDefs], maxMissing)
+    extras = [o for o in order if o[0] != SCHOOL]
+    kept, filled, imputed = impute([{**e["values"], **{k: e["extra"][k] for k, _h, _b in extras}} for e in ranked],
+                                   [m["key"] for m in metricDefs] + [k for k, _h, _b in extras],
+                                   maxMissing,
+                                   )
     for e, f, i in zip(ranked, filled, imputed):
         e["filled"], e["imputed"] = f, i
-    fronts = nonDominatedSort(rankVectors(filled, metricDefs, bucket, byHeading))
-    tiers = [sorted((ranked[i] for i in front), key=lambda e: -e["badge"]) for front in fronts]
+    order = [o for o in order if o[0] == SCHOOL or o[0] in kept]  # other metrics missing too often are dropped
+    vectors = [v + [countKey(f[k], b, h) for k, h, b in order if k != SCHOOL]
+               for v, f in zip(rankVectors(filled, metricDefs, bucket, byHeading), filled)]
+    fronts = nonDominatedSort(vectors)
+    tiers = [sorted((ranked[i] for i in front),
+                    key = lambda e: [-e["badge"] if k == SCHOOL else -countKey(e["filled"][k], b, h) for k, h, b in order],
+                    )
+             for front in fronts]
     for n, front in enumerate(fronts, 1):
         for i in front:
             ranked[i]["tier"] = n
@@ -130,22 +152,24 @@ def areaTiers(tabs, unranked, schools):
     return answer, [{**bySchool[s["locationCode"]], "reasons": s["reasons"]} for s in unranked if s["locationCode"] in bySchool]
 
 
-def smallerTier(entries, metricDefs, codes, bucket, byHeading, target):
+def smallerTier(entries, metricDefs, codes, bucket, byHeading, target, order=DEFAULT_ORDER):
     """
     Find ranking settings under which the area's best tier has at most target schools. Keeping byHeading, buckets wider
     than the current one are tried first; then, with byHeading flipped, every bucket from 0. The first that works wins.
-    :param entries: list of dict. the ranked pool of one tab, each with "school" (locationCode) and "data" (as for rankTab)
+    :param entries: list of dict. the ranked pool of one tab, each with "school" (locationCode), "data" and "extra" (as for
+                    rankTab)
     :param metricDefs: list of dict. the tab's metric definitions
     :param codes: set of str. location codes of the area's schools (the whole pool when ranked locally)
     :param bucket: int. current bucket width in percentage points
     :param byHeading: bool. current heading averaging
     :param target: int. largest acceptable size of the area's best tier
+    :param order: sequence of (str, bool, int). the sort order, kept as it is (see rankTab)
     :return: tuple (bucket: int, byHeading: bool, size of the area's best tier: int), or None if no setting works
     """
     answer = None
     tries = [(b, byHeading) for b in range(bucket + 1, MAX_BUCKET + 1)] + [(b, not byHeading) for b in range(MAX_BUCKET + 1)]
     for b, h in tries:
-        tiers, _rest = rankTab(entries, metricDefs, bucket=b / 100, byHeading=h)
+        tiers, _rest = rankTab(entries, metricDefs, bucket=b / 100, byHeading=h, order=order)
         size = next(n for n in (sum(e["school"]["locationCode"] in codes for e in tier) for tier in tiers) if n)  # best non-empty
         if size <= target:
             answer = b, h, size
