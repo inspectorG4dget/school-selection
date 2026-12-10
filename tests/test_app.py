@@ -8,6 +8,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import sqlite3
 
@@ -22,6 +23,7 @@ import constituents
 import crashes
 import crime
 import db
+import geocode
 import geometry
 import police
 import schoolSearch
@@ -36,6 +38,7 @@ import test_speedCameras
 APP = f"{__file__.rsplit('/tests/', 1)[0]}/app.py"
 DATASET = {"id": "testDataset", "fiscalYear": 2027, "updated": "test"}  # not the real id: no clash with real cache keys
 HOME = {"lat": 40.6424, "lon": -74.0766, "label": "10 RICHMOND TERRACE, Staten Island"}  # St. George, school district 31
+TIER_LAT, TIER_LON = 40.6, -74.09  # east end of the row of schools placed on Staten Island for the Tier 1 tests
 ISLAND = (40.56, 40.63, -74.18, -74.08)  # lat/lon box inside Staten Island where the stub places cameras
 
 
@@ -226,10 +229,93 @@ def testCityRanking(run, monkeypatch, tmp_path_factory):
                                                           for dbn in data])  # directory points in Brooklyn
     monkeypatch.setattr(snapshot, "latestYear", lambda: test_ranking.SAMPLE_YEAR)
     fetched = []
-    monkeypatch.setattr(snapshot, "fetch", lambda _year, dbn, _reportType: fetched.append(dbn) or data[dbn])
+    monkeypatch.setattr(snapshot, "fetch", lambda _year, dbn, _reportType, **_kwargs: fetched.append(dbn) or data[dbn])
     streamlit.cache_data.clear()  # an earlier test's (empty) directory is cached for the whole process
     streamlit.cache_resource.clear()
     for _ in range(2):
         app, _asked = run(tierCitywide=True)
         assert app.get("deck_gl_json_chart") and "(tiers ranked citywide)" in captions(app)
     assert sorted(fetched) == sorted(data)  # fetched by the first run only: the second replays the cached ranking
+
+
+@pytest.fixture
+def tierRun(run, monkeypatch, tmp_path_factory):
+    """
+    run, with the 20 real elementary Snapshots of test_ranking's sample as schools of the searched area (around HOME,
+    unlocated so their directory points are kept), ranked locally: 18 of them share Tier 1 with the default settings.
+    :param run: pytest fixture. see run
+    :param monkeypatch: pytest fixture. undoes the stubs after the test
+    :param tmp_path_factory: pytest fixture. for the first download of the sample
+    :return: function(**state) -> AppTest. the finished search, its Tier 1 search's child process waited for
+    """
+    data = {r["dbn"]: r["data"] for r in test_ranking.sampleSnapshots(tmp_path_factory)["reports"]}
+    y = schoolSearch.EARTH_RADIUS * math.log(math.tan(math.pi / 4 + math.radians(TIER_LAT) / 2))  # Web Mercator
+    monkeypatch.setattr(schoolSearch, "schools",
+                        lambda: [{"locationCode": dbn[2:], "name": dbn, "type": "DOE", "grades": "01,02,03,04,05",
+                                  "primaryAddressLine": "", "boroughName": "", "zip": "",
+                                  "x": schoolSearch.EARTH_RADIUS * math.radians(TIER_LON - 0.003 * k), "y": y}
+                                 for k, dbn in enumerate(data)])  # a row of points across Staten Island
+    monkeypatch.setattr(geocode, "geocode", lambda _address: None)  # schools stay at their directory points
+    monkeypatch.setattr(snapshot, "latestYear", lambda: test_ranking.SAMPLE_YEAR)
+    monkeypatch.setattr(snapshot, "fetch", lambda _year, dbn, _reportType, **_kwargs: data[dbn])
+    streamlit.cache_data.clear()  # an earlier test's (empty) directory is cached for the whole process
+    streamlit.cache_resource.clear()
+
+    def search(**state):
+        """Search with the given session state, then wait for the Tier 1 search the page started, if any."""
+        app, _asked = run(**state)
+        if "tierSearch" in app.session_state:
+            app.session_state["tierSearch"]["process"].wait(60)
+        return app
+    return search
+
+
+def tierDialogText(app):
+    """The Tier 1 suggestion's text, or None when it isn't shown."""
+    return next((m.value for m in app.markdown if "That's a lot of top-tier schools" in m.value), None)
+
+
+def testTierSuggestion(tierRun):
+    """
+    18 schools in Tier 1: the search runs in a child process and its suggestion, the first wider bucket with at most 5
+    (as test_ranking.testSmallerTierWidensBucket), pops up on the next check; applying it sets the settings, re-ranks the
+    whole page at once and confirms with a toast.
+    """
+    app = tierRun()
+    assert app.session_state["suggestTiers"] and app.slider(key="tierTarget").value == 5
+    assert tierDialogText(app) is None  # the search was still running when the page was drawn
+    app.run()
+    assert tierDialogText(app) == ("Tier 1 of Elementary has 18 schools. That's a lot of top-tier schools. Adjusting Bucket"
+                                   " size 0 → 19, would reduce the number of top-tier schools to 5, bubbling up the best of"
+                                   " the best.")
+    next(b for b in app.button if b.label == "Apply").click().run()
+    assert app.session_state["bucket"] == 19 and not app.session_state["byHeading"]
+    assert "Ranking settings updated: Bucket size 19, averaging within headings off" in [t.value for t in app.toast]
+    assert "Tier 1: 5 schools" in [e.label for e in app.expander]  # re-ranked at once: small enough, so no new search
+    assert tierDialogText(app) is None and not app.exception
+    app.run()
+    assert tierDialogText(app) is None and not app.toast  # the confirmation is shown once
+
+
+def testTierDeclined(tierRun):
+    """A declined suggestion isn't searched or shown again for the same signature; a new target asks again."""
+    app = tierRun()
+    app.run()
+    next(b for b in app.button if b.label == "No thanks").click().run()
+    signature = app.session_state["tierSearch"]["signature"]
+    assert signature in app.session_state["declinedTiers"] and tierDialogText(app) is None
+    app.run()
+    assert tierDialogText(app) is None and app.session_state["tierSearch"]["signature"] == signature
+    app.slider(key="tierTarget").set_value(6).run()
+    assert app.session_state["tierSearch"]["signature"] != signature  # a new search, for the new target
+    app.session_state["tierSearch"]["process"].wait(60)
+    app.run()
+    assert "would reduce the number of top-tier schools to 6" in tierDialogText(app)
+
+
+def testTierSuggestionsOff(tierRun):
+    """With suggestions turned off there is no target slider, no search and no dialog."""
+    app = tierRun(suggestTiers=False)
+    assert not [s for s in app.slider if s.key == "tierTarget"] and "tierSearch" not in app.session_state
+    app.run()
+    assert tierDialogText(app) is None

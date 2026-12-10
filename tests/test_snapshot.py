@@ -1,4 +1,7 @@
 """Unit tests for Snapshot parsing: value conversion, label cleaning and metric extraction from layout metadata."""
+import pytest
+import requests
+
 import snapshot
 
 HEADER = "\t".join(["school_type", "tab_code", "col_num", "group_name", "component_index", "component_type",
@@ -42,3 +45,14 @@ def testMetricDefinitions(monkeypatch):
     assert metrics[0]["label"] == "English — of students met standards"
     assert metrics[1]["label"] == "English — What percentage of families say  things?"
     assert metrics[0]["heading"] == "English"
+
+
+def testFetchSkipsServerErrors(monkeypatch):
+    """A report the server keeps failing on (500) is an empty Snapshot when skipping errors, and raises otherwise."""
+    def failing(_key, url):
+        """The Snapshot API answering 500, after db.cachedGet's retries."""
+        raise requests.HTTPError(f"500 Server Error: INTERNAL SERVER ERROR for url: {url}")
+    monkeypatch.setattr(snapshot.db, "cachedGet", failing)
+    assert snapshot.fetch(2025, "15K001", "EMS", skipErrors=True) == {}
+    with pytest.raises(requests.HTTPError):
+        snapshot.fetch(2025, "15K001", "EMS")

@@ -1,9 +1,12 @@
 """Non-dominated sorting of schools into tiers, with median imputation of gaps and a city-average badge."""
+import pickle
 import statistics
+import sys
 
 import snapshot
 
 MAX_MISSING = 0.2  # a metric missing for more than this share of a tab's schools is dropped from that tab's ranking
+MAX_BUCKET = 25  # widest bucket, in percentage points, offered by the app and tried by smallerTier
 
 
 def dominates(a, b):
@@ -125,3 +128,30 @@ def areaTiers(tabs, unranked, schools):
                  for k, tier in enumerate(tiers, 1)]
         answer.update({tab: tiers} if tiers else {})
     return answer, [{**bySchool[s["locationCode"]], "reasons": s["reasons"]} for s in unranked if s["locationCode"] in bySchool]
+
+
+def smallerTier(entries, metricDefs, codes, bucket, byHeading, target):
+    """
+    Find ranking settings under which the area's best tier has at most target schools. Keeping byHeading, buckets wider
+    than the current one are tried first; then, with byHeading flipped, every bucket from 0. The first that works wins.
+    :param entries: list of dict. the ranked pool of one tab, each with "school" (locationCode) and "data" (as for rankTab)
+    :param metricDefs: list of dict. the tab's metric definitions
+    :param codes: set of str. location codes of the area's schools (the whole pool when ranked locally)
+    :param bucket: int. current bucket width in percentage points
+    :param byHeading: bool. current heading averaging
+    :param target: int. largest acceptable size of the area's best tier
+    :return: tuple (bucket: int, byHeading: bool, size of the area's best tier: int), or None if no setting works
+    """
+    answer = None
+    tries = [(b, byHeading) for b in range(bucket + 1, MAX_BUCKET + 1)] + [(b, not byHeading) for b in range(MAX_BUCKET + 1)]
+    for b, h in tries:
+        tiers, _rest = rankTab(entries, metricDefs, bucket=b / 100, byHeading=h)
+        size = next(n for n in (sum(e["school"]["locationCode"] in codes for e in tier) for tier in tiers) if n)  # best non-empty
+        if size <= target:
+            answer = b, h, size
+            break
+    return answer
+
+
+if __name__ == "__main__":  # app.tierSearch's child process: smallerTier's pickled arguments on stdin, its answer on stdout
+    pickle.dump(smallerTier(*pickle.load(sys.stdin.buffer)), sys.stdout.buffer)
