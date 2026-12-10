@@ -35,6 +35,26 @@ def meters(lat1, lon1, lat2, lon2):
     return math.hypot(lat2 - lat1, (lon2 - lon1) * math.cos(math.radians(lat1))) * METERS_PER_DEGREE
 
 
+def index(points):
+    """STRtree over points (sequences starting with lat, lon), for near."""
+    return shapely.STRtree([shapely.geometry.Point(p[1], p[0]) for p in points])
+
+
+def near(points, tree, lat, lon, radius):
+    """
+    The points within radius metres of a point.
+    :param points: list of sequences. each starts with the point's lat, lon
+    :param tree: shapely.STRtree. from index(points)
+    :param lat: float. latitude of the centre
+    :param lon: float. longitude of the centre
+    :param radius: float. metres
+    :return: list of int. indices into points
+    """
+    reach = radius / METERS_PER_DEGREE / math.cos(math.radians(lat))  # degrees of longitude, wider than of latitude
+    return [int(i) for i in tree.query(shapely.geometry.Point(lon, lat).buffer(reach))
+            if meters(lat, lon, points[i][0], points[i][1]) <= radius]
+
+
 def districtOf(shapes, districtShapes, districtNumbers):
     """Return, for each shape, the number of the district containing its representative point (None if outside)."""
     answer = [None] * len(shapes)

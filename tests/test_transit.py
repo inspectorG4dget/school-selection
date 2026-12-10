@@ -130,3 +130,12 @@ def testNearestStops(network):
     assert first["name"] in {stops[s]["name"] for s in byMode["bus"]}
     assert all("Q06" in nearest[s] for s in byMode["bus"])  # the only sampled local bus, so it serves every bus stop
     assert len(transit.nearestStops(routes, stops, [(first["lat"], first["lon"]), FAR_AWAY])) <= 8  # two points, two modes
+
+
+def testRoutesByStop(network):
+    """Every stop of a route lists it, and nothing else does: the Q6 stops are the bus stops, the A and G ones the stations."""
+    routes = network["routes"]
+    served = transit.routesByStop(routes)
+    assert set(served) == {s for r in routes.values() for s in r["stops"]}
+    assert all(i in served[s] for i, r in routes.items() for s in r["stops"])
+    assert sum(len(ids) for ids in served.values()) == sum(len(r["stops"]) for r in routes.values())

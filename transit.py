@@ -114,6 +114,15 @@ def shownRoutes(routes, stops, area, home, schools):
             and (not r["express"] or servesNear(r, stops, [home]) and servesNear(r, stops, schools))}
 
 
+def routesByStop(routes):
+    """Stop id -> ids of the given routes (route id -> route, as from network) calling there."""
+    answer = {}
+    for i, r in routes.items():
+        for s in r["stops"]:
+            answer.setdefault(s, set()).add(i)
+    return answer
+
+
 def nearestStops(routes, stops, points, count=NEAREST):
     """
     The count closest stops of each mode to each point, among the stops of the given routes. Bus stops on opposite
@@ -124,10 +133,7 @@ def nearestStops(routes, stops, points, count=NEAREST):
     :param count: int. stops per mode per point
     :return: dict. stop id -> ids of the given routes calling there, ordered by route name
     """
-    served = {}  # stop id -> ids of the given routes calling there
-    for i, r in routes.items():
-        for s in r["stops"]:
-            served.setdefault(s, set()).add(i)
+    served = routesByStop(routes)
     answer = {}
     for lat, lon in points:
         picked = {}  # (mode, bus stop name or station id) -> stop id, nearest first

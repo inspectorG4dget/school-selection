@@ -65,6 +65,22 @@ DISTRICT_COUNTIES = {**dict.fromkeys(range(1, 7), "MN"), **dict.fromkeys(range(7
 CRIME_COLORS = [[215, 25, 28], [250, 140, 0]]  # felonies red, misdemeanors orange (crime.CATEGORIES order)
 CRIME_BAR_SIZE = 120  # icon pixels; a full-height bar (the pool's highest count) is half of it
 DEFAULT_CRASH_MONTHS = 12
+SORT_METRICS = {ranking.SCHOOL: "School metrics (Snapshot)", "teachers": "Teachers (school-wide)",  # sort order cards, in
+                "enrollment": "Enrollment (selected grades)",  # their default order
+                "classSize": "Class size (homeroom / core subjects)",
+                "transit": f"Transit lines within {transit.WALK:,} m", "yellowBus": "Yellow-bus routes",
+                "police": f"Police station houses within {crime.RADIUS} m",
+                "speedCameras": f"Speed cameras within {crime.RADIUS} m",
+                "crashes": f"Pedestrian crashes within {crime.RADIUS} m",
+                "felonies": f"Felonies within {crime.RADIUS} m", "misdemeanors": f"Misdemeanors within {crime.RADIUS} m"}
+HIGHER_BETTER = {ranking.SCHOOL, "teachers", "transit", "yellowBus", "police", "speedCameras"}  # default directions; others lower
+BUCKETED = {"crashes", "felonies", "misdemeanors"}  # sort metrics with a bucket slider
+MAX_COUNT_BUCKET = 10  # widest bucket of a counted sort metric, in counts
+SORT_CRIMES = ["felonies", "misdemeanors"]  # sort metrics of crime.nearby's counts, in their order
+DIRECTIONS = {False: "↓ Lower better", True: "↑ Higher better"}  # higher is better -> its option's text
+NEAR_LABELS = {"police": "police station houses", "speedCameras": "speed cameras", "crashes": "pedestrian crashes",  # on cards,
+               "felonies": "felonies", "misdemeanors": "misdemeanors"}  # the sort metrics counted within crime.RADIUS
+SORT_STATUS = {"loading": "loading, not used yet", "failed": "couldn't load, not used"}  # sort metrics left out, and why
 SHORT_LABELS = {"val_prof_pct_ela_all": "ELA proficiency", "val_prof_pct_mth_all": "Math proficiency",  # headline names
                 "val_grad_pct_4_all": "4-year graduation", "val_ccr_4yr_all": "College & career readiness",
                 "val_attendance_k8_all": "Attendance", "val_attendance_hs_all": "Attendance",
@@ -229,6 +245,33 @@ def loadCrime(today):
     return {"locations": locations, "tree": tree, "most": crime.most(counts)}
 
 
+def pointIndex(points):
+    """Points (sequences starting with lat, lon) with their spatial index, for geometry.near."""
+    return {"points": points, "tree": geometry.index(points)}
+
+
+@st.cache_resource(show_spinner="Indexing MTA stops…")
+def loadStopIndex():
+    """Every subway station and bus stop as [lat, lon, names of the lines calling there], indexed; built once per session."""
+    networks = [loadTransit(m) for m in TRANSIT_LABELS]
+    routes, stops = ({i: x for n in networks for i, x in n[part].items()} for part in ("routes", "stops"))
+    return pointIndex([[stops[s]["lat"], stops[s]["lon"], {routes[i]["name"] for i in served}]
+                       for s, served in transit.routesByStop(routes).items()])
+
+
+@st.cache_resource(show_spinner=False)
+def loadPoliceIndex():
+    """Every located NYPD precinct station house's point, indexed; built once per session."""
+    return pointIndex([[p["lat"], p["lon"]] for p in loadPolice()])
+
+
+@st.cache_resource(ttl="1d", show_spinner=False)
+def loadCrashIndex(today, months):
+    """The point of every pedestrian crash in the last months up to today, citywide, indexed; kept for the day."""
+    start = crashes.since(months, today)
+    return pointIndex([[c["lat"], c["lon"]] for c in loadCrashes(today) if c["date"] >= start])
+
+
 @st.cache_resource(ttl="1d")
 def loadCrashMax(today, months):
     """The most pedestrian crashes at any one place citywide in the last months up to today: the top of the colour scale."""
@@ -320,17 +363,55 @@ def constituentLines(school, bands, counts):
     """
     if counts is None:
         return []
-    students, teachers = (counts[n]["schools"].get(school["locationCode"]) for n in ("students", "teachers"))
+    teachers, perBand = teacherCount(school, counts), bandEnrollment(school, bands, counts)
     years = {n: c["year"].replace("-", "–") for n, c in counts.items()}
-    answer = [f"🧑‍🏫 {teachers['all']:,} teachers school-wide ({years['teachers']})"] if teachers is not None else []
-    served = [b for b in bands if set(GRADE_BANDS[b]) & school["gradeSet"] & set(constituents.GRADES)]
-    if students is None or not served:
+    answer = [f"🧑‍🏫 {teachers:,} teachers school-wide ({years['teachers']})"] if teachers is not None else []
+    if not perBand:
         return answer
-    perBand = {b: sum(students[c] for c in GRADE_BANDS[b]) for b in served}
-    if len(served) == 1:
-        return [f"🎒 {perBand[served[0]]:,} students in {served[0]} ({years['students']})"] + answer
+    if len(perBand) == 1:
+        band, students = next(iter(perBand.items()))
+        return [f"🎒 {students:,} students in {band} ({years['students']})"] + answer
     return [f"🎒 {sum(perBand.values()):,} students in the selected grades ({years['students']}): "
             f"{' · '.join(f'{n:,} in {b}' for b, n in perBand.items())}"] + answer
+
+
+def teacherCount(school, counts):
+    """A school's school-wide teacher count from the staff report (counts, from loadConstituents); None if it isn't listed."""
+    found = counts["teachers"]["schools"].get(school["locationCode"])
+    return found["all"] if found is not None else None
+
+
+def bandEnrollment(school, bands, counts):
+    """
+    A school's students in each selected grade band it serves, from the enrollment report.
+    :param school: dict. directory record with locationCode and gradeSet
+    :param bands: list of str. selected grade bands; those the report doesn't count (EL, SE) are left out
+    :param counts: dict. from loadConstituents
+    :return: dict of band -> students; empty when the report doesn't list the school or it serves no counted band
+    """
+    students = counts["students"]["schools"].get(school["locationCode"])
+    served = [b for b in bands if set(GRADE_BANDS[b]) & school["gradeSet"] & set(constituents.GRADES)]
+    return {b: sum(students[c] for c in GRADE_BANDS[b]) for b in served} if students is not None else {}
+
+
+def enrollment(school, bands, counts):
+    """A school's students in the selected grade bands it serves (see bandEnrollment); None if the report has none."""
+    perBand = bandEnrollment(school, bands, counts)
+    return sum(perBand.values()) if perBand else None
+
+
+def classSizeCodes(school, bands):
+    """Grade codes of the selected bands in the class size report that the school serves."""
+    return {c for b in bands if b in CLASS_SIZE_KINDS and set(GRADE_BANDS[b]) & school["gradeSet"] for c in GRADE_BANDS[b]}
+
+
+def yellowBusRoutes(school, bus):
+    """A school's stop-to-school yellow-bus routes (bus, from loadSchoolBus): 0 if it has no such bus, None if unpublished."""
+    code = schoolBus.optCode(school)
+    if code not in bus["stopToSchool"]:
+        return 0
+    routes = bus["routes"].get(code, [])
+    return len(routes) if routes else None
 
 
 def programSpan(program):
@@ -517,13 +598,103 @@ def candidates(area, types, bands):
     return [s for s in answer if area["union"].covers(shapely.geometry.Point(s["lon"], s["lat"]))]
 
 
-def rankSchools(schools, year, bucket=0, byHeading=False, progress=lambda _done, _total: None):
+def schoolPoint(school):
+    """A school's (lat, lon): where it was located in the area, else its directory point (citywide pools aren't geocoded)."""
+    return (school["lat"], school["lon"]) if "lat" in school else schoolSearch.mercatorToLatLon(school["x"], school["y"])
+
+
+def nearCount(index, radius):
+    """A sort measure: how many points of the index (from pointIndex) lie within radius metres of a school."""
+    return lambda school: len(geometry.near(index["points"], index["tree"], *schoolPoint(school), radius))
+
+
+def sortMeasure(key, bands, months, counties, today):
+    """
+    How to measure one sort metric at a school, loading its data (even when its map layer is off).
+    :param key: str. a key of SORT_METRICS other than ranking.SCHOOL
+    :param bands: list of str. selected grade bands
+    :param months: int. months of crash history
+    :param counties: list of str. boroughs whose speed cameras count
+    :param today: datetime.date. the day the data is for
+    :return: function(school) -> number or None (None: missing); or a key of SORT_STATUS when the data isn't there. A
+             download that fails raises requests.RequestException
+    """
+    if key == "police":
+        return nearCount(loadPoliceIndex(), crime.RADIUS)
+    if key == "crashes":
+        return nearCount(loadCrashIndex(today, months), crime.RADIUS)
+    if key in SORT_CRIMES:
+        data = loadCrime(today)
+        return lambda school: crime.nearby(data["locations"], data["tree"], *schoolPoint(school))[SORT_CRIMES.index(key)]
+    if key == "transit":
+        stops = loadStopIndex()
+        return lambda school: len({name for i in geometry.near(stops["points"], stops["tree"], *schoolPoint(school), transit.WALK)
+                                   for name in stops["points"][i][2]})  # lines, not stops: each line counts once
+    if key in ("teachers", "enrollment"):
+        counts = loadConstituents(today)
+        if counts is None:
+            return "failed"
+        return ((lambda school: teacherCount(school, counts)) if key == "teachers"
+                else lambda school: enrollment(school, bands, counts))
+    if key == "classSize":
+        sizes = loadClassSize(today)
+        return ("failed" if sizes is None
+                else lambda school: classSize.generalAverage(sizes["schools"].get(school["locationCode"], []),
+                                                             classSizeCodes(school, bands)))
+    if key == "yellowBus":
+        bus = loadSchoolBus()
+        return (lambda school: yellowBusRoutes(school, bus)) if "year" in bus else "failed"
+    if speedCameras.geoclientKey() == "":  # speed cameras can't be located without one
+        return "failed"
+    data = loadSpeedCameraData(today)
+    built = [db.get(cameraKey(data, county)) for county in counties]
+    return "loading" if None in built else nearCount(pointIndex([[c["lat"], c["lon"]] for b in built for c in b]), crime.RADIUS)
+
+
+def sortMeasures(keys, bands, months, counties):
+    """
+    How to measure each checked sort metric whose data is there (see sortMeasure), and why the others are left out.
+    :param keys: list of str. checked sort metrics, ranking.SCHOOL left out
+    :param bands: list of str. selected grade bands
+    :param months: int. months of crash history
+    :param counties: list of str. boroughs whose speed cameras count
+    :return: tuple (measures: dict of key -> function(school) -> number or None, status: dict of key -> SORT_STATUS key)
+    """
+    measures, status = {}, {}
+    for key in keys:
+        try:
+            found = sortMeasure(key, bands, months, counties, datetime.date.today())
+        except requests.RequestException as e:  # the other metrics still rank
+            logging.warning(f"Sort metric {key} not loaded: {e = }")
+            found = "failed"
+        (status if isinstance(found, str) else measures)[key] = found
+    return measures, status
+
+
+@st.cache_resource(ttl="1d", show_spinner="Measuring every school in the city for the sort order…")
+def loadCityValues(types, bands, months, keys, _measures):
+    """
+    The sort metrics' values of every school in the city of the types and grade bands; kept for the day.
+    :param types: tuple of str. selected school type codes, sorted
+    :param bands: tuple of str. selected grade bands
+    :param months: int or None. months of crash history (None unless crashes are measured: only part of the cache key)
+    :param keys: tuple of str. the sort metrics to measure
+    :param _measures: dict. from sortMeasures (left out of the cache key)
+    :return: dict of location code -> dict of metric key -> number or None
+    """
+    return {s["locationCode"]: {k: _measures[k](s) for k in keys} for s in candidates(None, types, bands)}
+
+
+def rankSchools(schools, year, values, bucket=0, byHeading=False, order=ranking.DEFAULT_ORDER,
+                progress=lambda _done, _total: None):
     """
     Fetch every candidate's Snapshot reports and rank each tab (ES, MS, HS, HST, EC, D75) separately.
     :param schools: list of dict. candidate directory records (from candidates): the pool ranked together
     :param year: int. Snapshot year
+    :param values: dict of location code -> dict of sort metric key -> number or None. every school's sort metrics
     :param bucket: float. bucket width on the 0-1 scale (see ranking.rankVectors); 0 ranks on exact values
     :param byHeading: bool. True ranks on each heading's average instead of every metric separately
+    :param order: tuple of (str, bool, int). the sort order (see ranking.rankTab)
     :param progress: function. called with the reports fetched so far and their total, after each one
     :return: tuple (tabs: dict of tab code -> list of tiers (see ranking.rankTab),
              unranked: list of school dicts with "reasons" (list of str) added)
@@ -545,10 +716,11 @@ def rankSchools(schools, year, bucket=0, byHeading=False, progress=lambda _done,
                                                              "isn't covered by any ranking.")
             continue
         for tab in snapshot.TABS[row["school_type"]]:
-            entries.setdefault(tab, []).append({"school": s, "row": row, "data": data, "tab": tab})
+            entries.setdefault(tab, []).append({"school": s, "row": row, "data": data, "tab": tab,
+                                                "extra": values[s["locationCode"]]})
     tabs = {}
     for tab in snapshot.TAB_NAMES:
-        tiers, rest = ranking.rankTab(entries.get(tab, []), definitions[tab], bucket=bucket, byHeading=byHeading)
+        tiers, rest = ranking.rankTab(entries.get(tab, []), definitions[tab], bucket=bucket, byHeading=byHeading, order=order)
         for e in rest:
             reasons.setdefault(e["school"]["locationCode"], []).append(noComparisonReason(e))
         tabs.update({tab: tiers} if tiers else {})
@@ -559,7 +731,7 @@ def rankSchools(schools, year, bucket=0, byHeading=False, progress=lambda _done,
 
 
 @st.cache_resource(ttl="1d", show_spinner=False)  # run by waitFor, on a thread without a script context: no Streamlit elements
-def loadCityRanking(year, types, bands, bucket, byHeading, _progress=lambda _done, _total: None):
+def loadCityRanking(year, types, bands, bucket, byHeading, order, months, _values, _progress=lambda _done, _total: None):
     """
     Every school in the city of the types and grade bands, ranked together as by rankSchools; kept for the day, so a
     search only cuts it down to its area (see ranking.areaTiers). Not to be changed: it is shared by every session. Must
@@ -569,10 +741,13 @@ def loadCityRanking(year, types, bands, bucket, byHeading, _progress=lambda _don
     :param bands: tuple of str. selected grade bands
     :param bucket: float. see rankSchools
     :param byHeading: bool. see rankSchools
+    :param order: tuple. see rankSchools
+    :param months: int or None. see loadCityValues (only part of the cache key)
+    :param _values: dict. see rankSchools, from loadCityValues (left out of the cache key)
     :param _progress: function. see rankSchools (left out of the cache key)
     :return: tuple, as from rankSchools
     """
-    return rankSchools(candidates(None, types, bands), year, bucket, byHeading, _progress)
+    return rankSchools(candidates(None, types, bands), year, _values, bucket, byHeading, order, _progress)
 
 
 def noSnapshotReason(school, year, upcoming):
@@ -643,8 +818,27 @@ def compareKey(tab, dbn):
     return f"compare-{tab}-{dbn}"
 
 
-def renderCard(entry, year):
-    """Render one ranked school: Compare checkbox, header, details, badges and a scrollable metric table."""
+def nearLine(extra, months):
+    """
+    Caption line of a school's ranked counts nearby: transit lines, then the counts within crime.RADIUS.
+    :param extra: dict. sort metric key -> value, of the metrics ranked (an entry's "extra")
+    :param months: int. months of crash history counted
+    :return: str. "" when none of them is ranked
+    """
+    near = [f"{extra[k]:,} {label}{f' ({months} months)' if k == 'crashes' else ''}" for k, label in NEAR_LABELS.items()
+            if k in extra]
+    return " · ".join(([f"🚇 {extra['transit']:,} transit lines within {transit.WALK:,} m"] if "transit" in extra else [])
+                      + ([f"📍 {' · '.join(near)} within {crime.RADIUS} m"] if near else []))
+
+
+def renderCard(entry, year, months):
+    """
+    Render one ranked school: Compare checkbox, header, details, badges, its ranked counts nearby and a scrollable metric
+    table.
+    :param entry: dict. a ranked entry (see rankSchools)
+    :param year: int. Snapshot year
+    :param months: int. months of crash history the ranking counted
+    """
     school, row = entry["school"], entry["row"]
     with st.container(border=True):
         link = snapshot.pageUrl(year, row["dbn"], row["report_type"])
@@ -659,6 +853,9 @@ def renderCard(entry, year):
         title.markdown(f"{schoolHeader(school, link, year)} {dbn}{badges}", unsafe_allow_html=True)
         st.caption(f"{schoolDetails(school)} · **{entry['badge']:.0%} of metrics above city average**")
         schoolCaptions(school)
+        near = nearLine(entry["extra"], months)
+        if near:
+            st.caption(near)
         table = [{"Metric": m["label"],
                   "Raw": (f"{formatValue(m['key'], entry['filled'][m['key']])} (imputed)" if m["key"] in entry["imputed"]
                           else formatValue(m["key"], entry["values"][m["key"]])),
@@ -722,7 +919,8 @@ def compareDialog(entries):
     compareCharts(entries)
 
 
-def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byHeading=False, target=0):
+def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byHeading=False, target=0,
+               order=ranking.DEFAULT_ORDER):
     """
     Start, keep or stop the background search for settings that shrink the open tab's Tier 1 (see ranking.smallerTier).
     A search runs in a child process per signature (ranking.py run as a script, so the app isn't re-imported there); a new
@@ -734,6 +932,7 @@ def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byH
     :param bucket: int. current bucket width in percentage points
     :param byHeading: bool. current heading averaging
     :param target: int. largest acceptable Tier 1
+    :param order: tuple. the sort order, kept by the search (see ranking.rankTab)
     :return: None. the search is kept in st.session_state.tierSearch
     """
     running = st.session_state.get("tierSearch")
@@ -746,10 +945,11 @@ def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byH
         del st.session_state.tierSearch
     if signature is None or signature in st.session_state.get("declinedTiers", set()) or len(tiers[0]) <= target:
         return
-    entries = [{"school": {"locationCode": e["school"]["locationCode"]}, "data": e["data"]} for tier in pool for e in tier]
+    entries = [{"school": {"locationCode": e["school"]["locationCode"]}, "data": e["data"], "extra": e["extra"]}
+               for tier in pool for e in tier]
     codes = {e["school"]["locationCode"] for tier in tiers for e in tier}
     process = subprocess.Popen([sys.executable, ranking.__file__], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    process.stdin.write(pickle.dumps((entries, definitions, codes, bucket, byHeading, target)))
+    process.stdin.write(pickle.dumps((entries, definitions, codes, bucket, byHeading, target, order)))
     process.stdin.close()
     st.session_state.tierSearch = {"signature": signature, "process": process, "done": False,
                                    "tier": f"Tier {tiers[0][0]['tier']}", "size": len(tiers[0]), "bucket": bucket,
@@ -760,8 +960,8 @@ def tierSearch(signature, pool=None, tiers=None, definitions=None, bucket=0, byH
 def pollTierSearch():
     """While a Tier 1 search runs, check it; when it finds settings, rerun the page to suggest them (else stay quiet)."""
     search = st.session_state.tierSearch
-    if search["process"].poll() is None:
-        return  # still searching
+    if search["done"] or search["process"].poll() is None:
+        return  # already read (the fragment ticks on until the next full run when nothing was found), or still searching
     search["done"] = True
     with search["process"].stdout as infile:
         found = pickle.loads(infile.read()) if search["process"].returncode == 0 else None  # else it crashed
@@ -1160,6 +1360,11 @@ def loadMissingCameras(counties, status):
             st.rerun()  # draw the built cameras
 
 
+def areaCounties(area):
+    """The boroughs (speedCameras.BOROUGHS codes) of the area's districts (area from findArea), sorted."""
+    return sorted({DISTRICT_COUNTIES[d] for d in area["neighbors"] | {area["district"]}})
+
+
 def speedCameraLayers(show, citywide, area):
     """
     Map layer of the speed cameras in the area, as camera icons facing their oncoming traffic, coloured by their tickets this
@@ -1173,8 +1378,7 @@ def speedCameraLayers(show, citywide, area):
     """
     if not show:
         return [], "", []
-    counties = (list(speedCameras.BOROUGHS) if citywide
-                else sorted({DISTRICT_COUNTIES[d] for d in area["neighbors"] | {area["district"]}}))
+    counties = list(speedCameras.BOROUGHS) if citywide else areaCounties(area)
     try:
         data = loadSpeedCameraData(datetime.date.today())
     except requests.RequestException as e:  # NYC Open Data unavailable; the rest still works
@@ -1307,6 +1511,61 @@ def forgetMyLocation():
     st.session_state.myLocation = None
 
 
+def moveSortCard(i, step):
+    """▲/▼ callback: swap the sort order card at place i with its neighbour step (-1 or 1) places away."""
+    cards = st.session_state.sortCards
+    cards[i], cards[i + step] = cards[i + step], cards[i]
+
+
+def sortCards():
+    """
+    The Sort Order section's cards, one per sort metric in their order: a checkbox to rank on it, ▲/▼ to move it and, while
+    checked, which direction is better and (for counts that vary by a few) a bucket size. School metrics stay checked and
+    higher-is-better.
+    :return: tuple (order: list of (key, higher is better, bucket) of the checked metrics, in card order; slots: dict of
+             key -> st.empty, where a checked metric says why it's left out)
+    """
+    cards = st.session_state.setdefault("sortCards", list(SORT_METRICS))  # keys, in card order
+    order, slots = [], {}
+    for i, key in enumerate(cards):
+        with st.container(border=True):
+            use, up, down = st.columns([8, 1, 1], vertical_alignment="center")
+            used = use.checkbox(SORT_METRICS[key],
+                                value = key == ranking.SCHOOL,
+                                key = f"sortUse-{key}",
+                                disabled = key == ranking.SCHOOL,  # the tiers start from the Snapshot metrics
+                                persist_state = "session",
+                                )
+            up.button("▲", key=f"sortUp-{key}", on_click=moveSortCard, args=(i, -1), type="tertiary", disabled=not i)
+            down.button("▼",
+                        key = f"sortDown-{key}",
+                        on_click = moveSortCard,
+                        args = (i, 1),
+                        type = "tertiary",
+                        disabled = i == len(cards) - 1,
+                        )
+            if not used:
+                continue  # collapsed to its name and arrows
+            higher = st.segmented_control("Direction",
+                                          list(DIRECTIONS),
+                                          default = key in HIGHER_BETTER,
+                                          required = True,
+                                          format_func = DIRECTIONS.get,
+                                          key = f"sortHigher-{key}",
+                                          label_visibility = "collapsed",
+                                          disabled = key == ranking.SCHOOL,
+                                          persist_state = "session",
+                                          )
+            bucket = st.slider("Bucket size (counts)", 0, MAX_COUNT_BUCKET, 0,
+                               help = "Floor counts into buckets this wide (5 → 0-4, 5-9, …) so near-equal schools tie; 0 = off",
+                               key = f"sortBucket-{key}",
+                               persist_state = "session",
+                               ) if key in BUCKETED else 0
+            slots[key] = st.empty()
+            order.append((key, higher, bucket))
+    return order, slots
+
+
 def searchPage():
     """Search page: filters, address search, map and tiered school cards."""
     with st.sidebar:  # every filter keeps its value for the session, so a trip to the Compare page doesn't reset it
@@ -1411,6 +1670,11 @@ def searchPage():
                                                 key = "tierCitywide",
                                                 persist_state = "session",
                                                 ) else ""  # after each tier number
+            st.divider()
+            st.markdown("**Sort Order**")
+            st.caption("Checked metrics join the Snapshot metrics in the tiers; within a tier, schools sort by the checked"
+                       " metrics from the top card down")
+            order, sortSlots = sortCards()
         with st.expander(label="Advanced Settings"):
             target = None  # None: no suggestions
             if st.toggle("Suggest a smaller Tier 1",
@@ -1467,11 +1731,19 @@ def searchPage():
             s["constituents"] = constituentLines(s, bands, counts)  # students and teachers, on the cards and the map
             s["classSize"] = classSizeLines(s, bands, sizes)  # plain text, for the map tooltip
             s["classSizeHtml"] = classSizeLines(s, bands, sizes, markup=True)  # for the cards
+        months = crashMonths if crashMonths is not None else DEFAULT_CRASH_MONTHS  # crash history the sort order counts
+        cameraCounties = list(speedCameras.BOROUGHS) if tierPool else areaCounties(area)  # cameras near the ranked schools
+        measures, sortStatus = sortMeasures([k for k, _h, _b in order if k != ranking.SCHOOL], bands, months, cameraCounties)
+        order = tuple(o for o in order if o[0] not in sortStatus)  # left out until their data is there
+        crashKey = months if "crashes" in measures else None  # crash history, as far as the ranking depends on it
         if not tierPool:
-            ranked = rankSchools(schools, year, bucket / 100, byHeading)
+            ranked = rankSchools(schools, year, {s["locationCode"]: {k: m(s) for k, m in measures.items()} for s in schools},
+                                 bucket / 100, byHeading, order)
         else:
+            values = loadCityValues(tuple(sorted(types)), tuple(bands), crashKey, tuple(measures), measures)
             fetched = {}  # done and total Snapshots fetched; written by the worker, read by waitFor each second
-            ranked = waitFor(lambda: loadCityRanking(year, tuple(sorted(types)), tuple(bands), bucket / 100, byHeading,
+            ranked = waitFor(lambda: loadCityRanking(year, tuple(sorted(types)), tuple(bands), bucket / 100, byHeading, order,
+                                                     crashKey, values,
                                                      lambda done, total: fetched.update(done=done, total=total),
                                                      ),
                              "Ranking schools citywide (the first time downloads every school's Snapshot in the city, which"
@@ -1479,6 +1751,8 @@ def searchPage():
                              status = lambda: f" · {fetched['done']:,} / {fetched['total']:,} Snapshots" if fetched else "",
                              )
         tabs, unranked = ranking.areaTiers(*ranked, schools)
+    for key, why in sortStatus.items():
+        sortSlots[key].caption(SORT_STATUS[why])
 
     definitions = {m["key"]: m["label"] for tiers in tabs.values() for e in tiers[0][:1] for m in e["metrics"]}
     with headlineSlot:
@@ -1513,7 +1787,8 @@ def searchPage():
     shown = unranked if active == "Unranked" else [e["school"] for tier in tabs.get(active, []) for e in tier]
     tabEntries = {e["school"]["locationCode"]: [e] for tier in tabs.get(active, []) for e in tier}  # tiers in this tab
     signature = ((active, location["label"], tuple(sorted(types)), tuple(bands), includeNeighbors, tolerance, bucket, byHeading,
-                  tierPool, target) if target is not None and active in tabs else None)  # what a Tier 1 search depends on
+                  tierPool, target, order, crashKey)
+                 if target is not None and active in tabs else None)  # what a Tier 1 search depends on
     tierSearch(signature,
                pool = ranked[0].get(active),
                tiers = tabs.get(active),
@@ -1521,6 +1796,7 @@ def searchPage():
                bucket = bucket,
                byHeading = byHeading,
                target = target,
+               order = order,
                )
     if "tierSuggestion" in st.session_state:
         tierDialog(snapshot.TAB_NAMES[active], st.session_state.pop("tierSuggestion"))
@@ -1528,6 +1804,9 @@ def searchPage():
         pollTierSearch()
     crashMarkers, crashLegend = crashLayers(crashMonths, area["union"], crashCitywide)
     cameraMarkers, cameraLegend, missingCameras = speedCameraLayers(showSpeedCameras, speedCameraCitywide, area)
+    if sortStatus.get("speedCameras") == "loading":  # the sort order waits for these boroughs' cameras too
+        data = loadSpeedCameraData(datetime.date.today())
+        missingCameras = sorted(set(missingCameras) | {c for c in cameraCounties if db.get(cameraKey(data, c)) is None})
     mapLayers += (transitLayers(modes, area["union"], location, shown) + crashMarkers + cameraMarkers  # under the schools
                   + policeLayers(showPolice, area["union"], location))
     byPlace = {}  # (lat, lon) -> the schools there; several schools often share one building
@@ -1610,7 +1889,7 @@ def searchPage():
                                  ):
                     with st.container(height=TIER_HEIGHT if len(shown) > 1 else "content"):
                         for e in shown:
-                            renderCard(e, year)
+                            renderCard(e, year, months)
     loadMissingCameras(missingCameras, cameraStatus)  # last, so the whole page stays on screen while they download
 
 

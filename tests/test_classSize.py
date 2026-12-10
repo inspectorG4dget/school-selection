@@ -123,3 +123,15 @@ def testDescribe(sampleBook):
     assert classSize.describe("SC 12:1:4").endswith("at most 12 students, 1 teacher and 4 paraprofessionals")
     assert classSize.describe("SC 12:1").endswith("at most 12 students, 1 teacher and 0 paraprofessionals")
     assert classSize.describe("Something new") == ""
+
+
+def testGeneralAverage(sampleBook):
+    """Every class but the special ones weighs the same; a school with only special classes in the grades has none."""
+    rows = classSize.parseWorkbook(sampleBook)
+    grades = {"0K", "01", "02", "03", "04", "05"}
+    found = [(a, c) for p, a, c in classSize.averages(rows["M140"], grades | {classSize.COMBINED}) if not p.startswith("SC")]
+    assert classSize.generalAverage(rows["M140"], grades | {classSize.COMBINED}) == pytest.approx(
+        sum(a * c for a, c in found) / sum(c for _a, c in found))
+    assert any(p.startswith("SC") for p, *_rest in classSize.averages(rows["M140"], {classSize.COMBINED}))
+    assert classSize.generalAverage(rows["M140"], {classSize.COMBINED}) is None  # special classes only
+    assert classSize.generalAverage(rows["M475"], {"0K"}) is None

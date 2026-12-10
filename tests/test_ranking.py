@@ -124,6 +124,65 @@ def testRankTabBucketsMergeTiers():
     assert [len(t) for t in ranking.rankTab(entries, defs, bucket=0.05)[0]] == [2]
 
 
+def sortEntries(extras):
+    """Entries tied on one Snapshot metric (90%, badge 1), each with the given sort metric values as its "extra"."""
+    return [{"data": {"v1": "90%", "c1": "50%"}, "extra": x} for x in extras]
+
+
+SORT_DEFS = [{"key": "v1", "label": "One", "cityKey": "c1", "heading": None}]  # sortEntries' one Snapshot metric
+
+
+def testCountKey():
+    """Counts are floored into buckets (0 keeps them) and negated when lower is better."""
+    assert [ranking.countKey(n, 5) for n in (0, 4, 5, 9, 10)] == [0, 0, 1, 1, 2]
+    assert ranking.countKey(7, higher=False) == -7 and ranking.countKey(7) == 7
+
+
+def testRankTabOrderAddsDimensions():
+    """A checked metric splits schools the Snapshot metrics tie on, in its direction; unchecked, they share Tier 1."""
+    rows = [{"crimes": 30}, {"crimes": 10}, {"crimes": 20}]
+    assert [len(t) for t in ranking.rankTab(sortEntries(rows), SORT_DEFS)[0]] == [3]
+    lower = ranking.DEFAULT_ORDER + (("crimes", False, 0),)
+    assert [[e["extra"]["crimes"] for e in t] for t in ranking.rankTab(sortEntries(rows), SORT_DEFS, order=lower)[0]] == \
+        [[10], [20], [30]]
+    higher = ranking.DEFAULT_ORDER + (("crimes", True, 0),)
+    assert [[e["extra"]["crimes"] for e in t] for t in ranking.rankTab(sortEntries(rows), SORT_DEFS, order=higher)[0]] == \
+        [[30], [20], [10]]
+
+
+def testRankTabOrderBucketsTie():
+    """Counts in the same bucket tie in the Pareto sort: 10 and 14 share Tier 1 with buckets of 5, 15 is a tier below."""
+    order = ranking.DEFAULT_ORDER + (("crashes", False, 5),)
+    tiers, _rest = ranking.rankTab(sortEntries([{"crashes": 14}, {"crashes": 10}, {"crashes": 15}]), SORT_DEFS, order=order)
+    assert [sorted(e["extra"]["crashes"] for e in t) for t in tiers] == [[10, 14], [15]]
+
+
+def testRankTabOrderSortsTiers():
+    """Within a tier schools sort by the order's keys in turn, like a spreadsheet; ties on one fall through to the next."""
+    rows = [{"a": 2, "b": 3, "c": 0}, {"a": 1, "b": 1, "c": 0}, {"a": 3, "b": 4, "c": 0}, {"a": 2, "b": 2, "c": 1},
+            {"a": 3, "b": 1, "c": 0}]  # a lower, b and c higher is better: trade-offs, but the last is beaten by the second
+
+    def triples(order):
+        """(a, b, c) of every school, tier by tier, ranked with the order."""
+        return [[(e["extra"]["a"], e["extra"]["b"], e["extra"]["c"]) for e in t]
+                for t in ranking.rankTab(sortEntries(rows), SORT_DEFS, order=order)[0]]
+    assert triples((("a", False, 0), ("c", True, 0), ("b", True, 0))) == [[(1, 1, 0), (2, 2, 1), (2, 3, 0), (3, 4, 0)],
+                                                                          [(3, 1, 0)]]
+    assert triples((("a", False, 0), ("b", True, 0), ("c", True, 0))) == [[(1, 1, 0), (2, 3, 0), (2, 2, 1), (3, 4, 0)],
+                                                                          [(3, 1, 0)]]
+
+
+def testRankTabOrderImputesAndDrops():
+    """A sort metric missing once in five is imputed with its median; missing more often, it is left out of the ranking."""
+    order = ranking.DEFAULT_ORDER + (("teachers", True, 0),)
+    entries = sortEntries([{"teachers": n} for n in (10, 20, 30, 40, None)])
+    tiers, _rest = ranking.rankTab(entries, SORT_DEFS, order=order)
+    assert entries[4]["filled"]["teachers"] == 25 and entries[4]["imputed"] == {"teachers"}
+    assert [[e["filled"]["teachers"] for e in t] for t in tiers] == [[40], [30], [25], [20], [10]]
+    tiers, _rest = ranking.rankTab(sortEntries([{"teachers": n} for n in (10, 20, None, None)]), SORT_DEFS, order=order)
+    assert [len(t) for t in tiers] == [4]
+
+
 def tierPairs(tiers):
     """(DBN, tier number) of every entry, tier by tier."""
     return [[(e["row"]["dbn"], e["tier"]) for e in tier] for tier in tiers]
