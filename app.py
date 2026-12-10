@@ -1411,7 +1411,7 @@ def searchPage():
                                                 key = "tierCitywide",
                                                 persist_state = "session",
                                                 ) else ""  # after each tier number
-        with st.expander(label="Advanced settings"):
+        with st.expander(label="Advanced Settings"):
             target = None  # None: no suggestions
             if st.toggle("Suggest a smaller Tier 1",
                          value = True,
