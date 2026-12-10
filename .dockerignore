@@ -8,3 +8,6 @@ __pycache__/
 .streamlit/
 *.tar
 *.tar.gz
+.agents/
+.claude/
+.env
