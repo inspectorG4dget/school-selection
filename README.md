@@ -78,8 +78,8 @@ The running version is in the image label `org.opencontainers.image.version` and
 
 The public site runs on [Render](https://render.com) with the native Python runtime (no Docker). The service is set up
 by hand in the Render dashboard (no Blueprint); `render.yaml` at the repo root records its settings: an always-on
-`starter` web service in Virginia that installs the lockfile with Poetry and runs `.venv/bin/streamlit run app.py`, with
-a 5 GB persistent disk mounted at `/var/data`. Environment variables:
+`standard` (2 GB) web service in Virginia that installs the lockfile with Poetry and runs
+`.venv/bin/streamlit run app.py`, with a 5 GB persistent disk mounted at `/var/data`. Environment variables:
 
 | Variable | Value |
 |---|---|

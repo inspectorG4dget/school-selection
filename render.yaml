@@ -4,7 +4,7 @@ services:
     name: school-selection
     runtime: python
     region: virginia  # closest to NYC; fixed once the service exists
-    plan: starter  # always on: the refresh thread must keep running; free instances sleep and can't have disks
+    plan: standard  # 2 GB, always on: ~570 MB with every layer on, ~800 MB during the weekly refresh; free instances sleep
     autoDeploy: false  # deploys come only from the CI deploy hook, after tests pass
     buildCommand: "pip install poetry==2.5.2 && poetry install --only main --no-root --no-interaction"  # Poetry version: keep in step with the Dockerfile and CI
     startCommand: ".venv/bin/streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true --browser.gatherUsageStats false"
