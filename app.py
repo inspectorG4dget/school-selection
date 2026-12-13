@@ -27,6 +27,7 @@ import geocode
 import geometry
 import police
 import ranking
+import refresh
 import schoolBus
 import schoolSearch
 import snapshot
@@ -1338,9 +1339,7 @@ def buildCameras(data, county, status):
                if c is not None]
     bar.empty()
     logging.info(f"Speed camera places located in {borough}: {len(located)} of {len(places)}")  # test_live checks the share
-    db.forgetOthers(f"speedCameras:{county}", cameraKey(data, county))  # last month's cameras
     db.put(cameraKey(data, county), speedCameras.merge(located))
-    speedCameras.forgetTickets(county)  # kept only so an interrupted build resumes where it stopped
 
 
 def loadMissingCameras(counties, status):
@@ -1485,15 +1484,6 @@ def activeTabLabel(labels):
     answer = next((label for label in labels if label.rsplit(" (", 1)[0] == name), labels[0])
     st.session_state[TABS_KEY] = answer  # set before the tabs are drawn, so they open on it
     return answer
-
-
-def refreshButton():
-    """Sidebar button that clears the local cache so everything is re-downloaded on demand; drawn last in the sidebar."""
-    if not st.sidebar.button("Refresh data", help="Clear the local cache and re-download everything on demand"):
-        return
-    db.clear()
-    st.cache_data.clear()
-    st.cache_resource.clear()
 
 
 def useMyLocation():
@@ -1711,7 +1701,6 @@ def searchPage():
     if location is not None and area is None:
         st.error(f"{location['label']} is not inside a NYC school district.")
     if area is None:
-        refreshButton()  # the sidebar ends here when there is no area to show
         st.pydeck_chart(pdk.Deck(layers = [],  # map layers need a searched area
                                  initial_view_state = NYC_VIEW,
                                  tooltip = TOOLTIP,
@@ -1765,7 +1754,6 @@ def searchPage():
     with zoneSlot:
         shownLevels = {level for level in LEVEL_COLORS
                        if level in area["zones"] and st.toggle(f"Show {level} zones", value=True)}
-    refreshButton()
 
     layers = loadLayers()
     districts = [mapFeature(f, n) for f, n in zip(layers["district"]["features"], layers["district"]["numbers"])]
@@ -1893,7 +1881,26 @@ def searchPage():
     loadMissingCameras(missingCameras, cameraStatus)  # last, so the whole page stays on screen while they download
 
 
+def afterRefresh():
+    """Run on the refresh thread after each refresh: drop Streamlit's in-memory caches, then refill them from the database."""
+    st.cache_data.clear()
+    st.cache_resource.clear()  # also startRefresh's entry: refresh.startOnce keeps a second thread from starting
+    today = datetime.date.today()
+    for loader, args in ((loadLayers, ()), (loadTransit, ("subway",)), (loadTransit, ("bus",)), (loadPolice, ()),
+                         (loadPrecinctShapes, ()), (loadDirectory, ()), (loadCrashes, (today,)), (loadCrime, (today,)),
+                         (loadSchoolBus, ()), (loadClassSize, (today,)), (loadConstituents, (today,)),
+                         (loadSpeedCameraData, (today,))):  # not loadCityRanking: it depends on the visitor's choices
+        refresh.attempt(loader, *args)
+
+
+@st.cache_resource
+def startRefresh():
+    """Start the daily data refresh on a background thread, once per server process (on its first page load)."""
+    refresh.startOnce(lambda: refresh.loop(afterRefresh))
+
+
 st.set_page_config(page_title="NYC School Selection", layout="wide")
+startRefresh()
 st.navigation([st.Page(searchPage, title="Search", icon="🔎", default=True),
                st.Page(comparePage, title="Compare Schools", icon="📊"),
                ]).run()

@@ -12,7 +12,7 @@ import requests
 import classSize
 import db
 
-TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # never cleared by the app's Refresh button
+TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # outside the app's cache database
 SCHOOLS = {"01M015", "01M020", "27Q042", "24Q058", "02M475", "01M034",  # K-5, bridges, 6 + MS, 6 only, HS, MS with AIS,
            "01M140"}  # K-8 special classes
 SHEETS = ["K-5 Average", "MS HS Average"]

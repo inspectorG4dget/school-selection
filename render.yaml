@@ -1,0 +1,26 @@
+# The settings of the Render web service, which is set up by hand in the dashboard (no Blueprint): keep the two in step.
+services:
+  - type: web
+    name: school-selection
+    runtime: python
+    region: virginia  # closest to NYC; fixed once the service exists
+    plan: standard  # 2 GB, always on: ~570 MB with every layer on, ~800 MB during the weekly refresh; free instances sleep
+    autoDeploy: false  # deploys come only from the CI deploy hook, after tests pass
+    buildCommand: "pip install poetry==2.5.2 && poetry install --only main --no-root --no-interaction"  # Poetry version: keep in step with the Dockerfile and CI
+    startCommand: ".venv/bin/streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true --browser.gatherUsageStats false"
+    healthCheckPath: /_stcore/health
+    disk:
+      name: school-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: TZ
+        value: America/New_York
+      - key: DATA_DIR
+        value: /var/data
+      - key: ANTHROPIC_API_KEY
+        sync: false  # set by hand in the Render dashboard
+      - key: NYC_GEOCLIENT_KEY
+        sync: false  # set by hand in the Render dashboard

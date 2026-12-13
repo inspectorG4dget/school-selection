@@ -45,7 +45,7 @@ def fetch(year, dbn, reportType, skipErrors=False):
 
 def latestYear():
     """Return the newest year whose index exists and whose reports are already released (not embargoed)."""
-    answer = db.get("latestYear")
+    answer = None if db.forced("latestYear") else db.get("latestYear")  # the weekly refresh re-detects it
     if answer is not None:
         return answer
     for answer in range(datetime.date.today().year + 1, FIRST_YEAR - 1, -1):
