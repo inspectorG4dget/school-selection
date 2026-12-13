@@ -10,7 +10,7 @@ import geocode
 import geometry
 import police
 
-TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # never cleared by the app's Refresh button
+TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # outside the app's cache database
 BOROUGHS = {"Manhattan": 22, "Bronx": 12, "Brooklyn": 23, "Queens": 17, "Staten Island": 4}  # precincts listed, as of 2026-12
 
 

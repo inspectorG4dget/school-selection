@@ -14,6 +14,7 @@ import streamlit.testing.v1
 
 import geocode
 import police
+import refresh
 import snapshot
 import speedCameras
 
@@ -25,6 +26,8 @@ import sys
 import streamlit as st
 
 sys.path.insert(0, {root!r})
+import refresh
+refresh.loop = lambda _after: None  # no background refresh competing with the test's downloads
 st.session_state.setdefault("myLocation", {location!r})  # as if located: the searchbox can't be typed into by the agent API
 runpy.run_path({app!r}, run_name="__main__")
 """  # a server's script: the app, with an address already searched
@@ -57,8 +60,9 @@ def testSpeedCamerasLocated():
     assert all(40.49 < c["lat"] < 40.65 and -74.26 < c["lon"] < -74.05 for c in located)
 
 
-def testAppSearch():
+def testAppSearch(monkeypatch):
     """A real address yields its district, ranked tabs, tier expanders and yellow-bus lines without exceptions."""
+    monkeypatch.setattr(refresh, "loop", lambda _after: None)  # no background refresh competing with the test's downloads
     app = streamlit.testing.v1.AppTest.from_file(APP, default_timeout=900)
     app.run()  # the searchbox component can't be typed into here, so set its result as if a suggestion were picked
     app.session_state["addressSearch"]["result"] = geocode.geocode("280 Albany Ave, Brooklyn")

@@ -13,7 +13,7 @@ import constituents
 import db
 import test_classSize
 
-TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # never cleared by the app's Refresh button
+TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # outside the app's cache database
 SCHOOLS = {"01M015", "02M475", "06M173", "84K037"}  # elementary, high school (71M475 in the staff report: its prefix is
 LOCATIONS = {d[2:] for d in SCHOOLS}  # the high-school superintendency), listed twice in the staff report, charter
 

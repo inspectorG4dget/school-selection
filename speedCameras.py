@@ -91,11 +91,6 @@ def tickets(data, county, period):
                         )
 
 
-def forgetTickets(county):
-    """Drop a borough's cached ticket counts, once its cameras are built from them."""
-    db.forgetOthers(f"speedCameraTickets:{county}", "")  # every key but "", which no row has
-
-
 def texts(row):
     """
     The location text of a ticket row, cut across its two fields. When street_name is full, the cut may fall mid-word

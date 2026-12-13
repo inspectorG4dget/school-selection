@@ -86,6 +86,6 @@ def testReportDates(monkeypatch, tmp_path):
                                      raise_for_status = lambda: None,
                                      )
     monkeypatch.setattr(requests, "get", fakeGet)
-    today = datetime.date(2026, 12, 7)
+    today = datetime.date.today()  # copies are dated by the clock: another day's would be re-fetched on every call
     assert crime.reportDates(today) == ("2026-01-01", "2026-09-30") == crime.reportDates(today)
     assert len(sent) == 1 and "max(rpt_dt)" in sent[0]["$select"]

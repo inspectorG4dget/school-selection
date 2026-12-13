@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Poetry
-        run: pipx install poetry==2.5.2
+        run: pipx install poetry==2.5.2  # keep in step with the Dockerfile and render.yaml
       - name: Install lint tools (dev group only, hash-pinned lockfile)
         run: poetry install --only dev --no-root --no-interaction  # flake8 and its plugins; the app's packages aren't needed
       - name: Run flake8  # settings in .flake8
@@ -56,12 +56,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Poetry
-        run: pipx install poetry==2.5.2
+        run: pipx install poetry==2.5.2  # keep in step with the Dockerfile and render.yaml
       - name: Install dependencies (hash-pinned lockfile)
         run: poetry install --no-interaction  # poetry.toml puts the virtualenv in .venv/
       - name: Run tests
         env:
           NYC_GEOCLIENT_KEY: ${{ secrets.NYC_GEOCLIENT_KEY }}  # empty on Dependabot and fork PRs, which skip the Geoclient test
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}  # no test calls Claude yet (unit tests stub it)
         run: .venv/bin/pytest -m "${{ matrix.suite.marker }}" -rA 2>&1 | tee pytest.log
       - name: Report test status
         if: always()
@@ -137,6 +138,22 @@ jobs:
           path: ${{ env.TARBALL }}
           compression-level: 0  # already gzipped
           retention-days: 1
+
+  deploy:  # main only, once both test suites passed: Render deploys through its deploy hook (render.yaml sets autoDeploy off)
+    name: Deploy to Render
+    if: github.event_name == 'push'
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Trigger the deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          status=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$RENDER_DEPLOY_HOOK_URL")
+          echo "### Render deploy hook: HTTP $status" >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in 200|201|202) ;; *) echo "::error::Render deploy hook answered HTTP $status"; exit 1 ;; esac
 
   release:  # main only, and only when every test suite and both image builds passed on this commit
     name: Release

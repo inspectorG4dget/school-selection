@@ -61,8 +61,7 @@ docker run -p 8501:8501 -v school-data:/app/DataFiles -e ANTHROPIC_API_KEY schoo
 ```
 
 The cache lives in the named volume `school-data` (shared by both commands), so it survives `docker compose down`,
-`docker run --rm` and image upgrades. To start from an empty cache, run `docker volume rm school-data` (or press
-**Refresh data** in the app). The container runs as a non-root user and reports health via Streamlit's
+`docker run --rm` and image upgrades. To start from an empty cache, run `docker volume rm school-data`. The container runs as a non-root user and reports health via Streamlit's
 `/_stcore/health`.
 
 **Released images.** Every merge to `main` that passes all checks is published as release `vN` (serial integers from
@@ -74,6 +73,47 @@ docker run -p 8501:8501 -v school-data:/app/DataFiles ghcr.io/inspectorg4dget/sc
 ```
 
 The running version is in the image label `org.opencontainers.image.version` and the `APP_VERSION` environment variable.
+
+## Render deployment
+
+The public site runs on [Render](https://render.com) with the native Python runtime (no Docker). The service is set up
+by hand in the Render dashboard (no Blueprint); `render.yaml` at the repo root records its settings: an always-on
+`starter` web service in Virginia that installs the lockfile with Poetry and runs `.venv/bin/streamlit run app.py`, with
+a 5 GB persistent disk mounted at `/var/data`. Environment variables:
+
+| Variable | Value |
+|---|---|
+| `DATA_DIR` | `/var/data`: the folder of `schools.db` (unset locally and in Docker, where it is `DataFiles/`) |
+| `TZ` | `America/New_York`, so "today", the Sunday check and 04:00 match the city's data |
+| `ANTHROPIC_API_KEY` | Set by hand in the Render dashboard (a GitHub secret isn't visible to Render) |
+| `NYC_GEOCLIENT_KEY` | Set by hand in the Render dashboard |
+
+Render's own auto-deploy is off: on every merge to `main`, once both test suites pass, the CI `deploy` job calls the
+service's deploy hook, kept in the repository secret `RENDER_DEPLOY_HOOK_URL` (Render → service → Settings → Deploy
+Hook). Render builds from this repository only when the hook is called. One-time setup: New → Web Service → this
+repository, with the settings in `render.yaml` (Auto-Deploy off) and the two keys above in the Environment tab, then
+copy the deploy hook URL into the GitHub secret.
+
+**Data refresh.** Visitors can't trigger downloads of whole datasets: the app refreshes its data itself, on a background
+thread started by the first page load after the server starts. It refreshes at once when the database has never been
+refreshed or not in the last day, then every day at 04:00: the daily datasets (crashes, crime, class sizes, enrollment
+and teachers, the speed camera dataset, the bus-eligibility page) every time, and on Sundays (and on an empty database)
+also the data that otherwise never changes once cached (district and zone polygons, the school directory, MTA routes,
+NYPD precincts, school-bus data, the Snapshot index and layout). Weekly runs also download whatever a search fetches per
+school and isn't cached yet: every school's Snapshot for the newest year and the geocode of every school's address. So the
+first search in a district doesn't wait for them; on an empty database this first pass takes a while, afterwards only new
+schools, changed addresses and a new Snapshot year are fetched. After each run it clears and re-warms the app's
+in-memory caches. A failed download is logged and the previous copy stays in use. To refresh by hand (it doesn't touch a
+running server's in-memory caches):
+
+```bash
+.venv/bin/python refresh.py             # daily datasets
+.venv/bin/python refresh.py --weekly    # and the data cached under fixed keys
+```
+
+**History.** The database keeps every version of every dataset: each copy is stored compressed with the time it was
+first fetched and the last time the source still returned it, so an unchanged download adds no row and no row is ever
+deleted. A database from before this scheme is converted in place the first time the app opens it.
 
 ## Using the app
 
@@ -90,7 +130,6 @@ The running version is in the image label `org.opencontainers.image.version` and
 | Public transit | Show subway lines and/or bus routes (both off by default). Only routes crossing your district (and the neighbouring districts, when included) are drawn; express buses only when they stop within a 15-minute walk (1200 m) of both your home and a school on the map. The 2 nearest subway stations and 2 nearest bus stops of those routes are marked around your home and each school. The first time each is switched on, the MTA's schedule files are downloaded and read (up to a minute) |
 | Headline metrics | Which metrics the map tooltip lists |
 | Zone layers | Show/hide the elementary, middle and high-school zone layers |
-| Refresh data | Clears the local cache so everything is re-downloaded on demand |
 
 Which zones are drawn follows the grade selection: grades up to 5 use elementary zones, 6–8 middle-school zones, and
 9–12 high-school zones. A zone type is skipped when the address has none (many districts have no middle-school zones).
@@ -165,11 +204,13 @@ classSize.py      Class size reports from InfoHub: newest school workbook, count
 constituents.py   Enrollment per grade (Demographic Snapshot) and teacher counts (staff report) per school, from InfoHub
 eligibility.py    Bus-eligibility table: fetched, parsed by Claude when it changes, stored; grade/distance lookup
 transit.py        MTA subway and bus routes and stops from the GTFS feeds; route filtering and nearest stops
-db.py             SQLite fetch cache (DataFiles/schools.db)
+db.py             SQLite fetch cache (DataFiles/schools.db, or $DATA_DIR): every version of every dataset, compressed
+refresh.py        Scheduled data refresh: daily and weekly re-fetches, per-school pre-fetch, the background thread, CLI
 tests/            pytest suite
 DataFiles/        Local cache (git-ignored; a named volume in Docker)
 Dockerfile        Multi-stage image: Poetry-installed .venv, non-root user, health check
 compose.yaml      One-command run with the school-data volume
+render.yaml       Render web service settings, applied by hand in the dashboard (native Python runtime, disk, env vars)
 .github/          CI/release workflow and Dependabot config
 ```
 

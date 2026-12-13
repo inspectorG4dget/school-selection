@@ -14,6 +14,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 import requests
@@ -29,6 +30,7 @@ import db
 import geocode
 import geometry
 import police
+import refresh
 import schoolSearch
 import snapshot
 import speedCameras
@@ -71,7 +73,9 @@ def run(monkeypatch, tmp_path, tmp_path_factory):
     if os.path.exists(realDb):  # reuse the district and zone polygons already downloaded; CI downloads them once per test
         with contextlib.closing(sqlite3.connect(db.DBPATH)) as conn, conn:
             conn.execute("ATTACH DATABASE ? AS real", (realDb,))
-            conn.execute("INSERT INTO cache SELECT * FROM real.cache WHERE key LIKE 'polygons:%'")
+            if "fetchedAt" in {c[1] for c in conn.execute("PRAGMA real.table_info(cache)")}:  # not migrated yet: not reused
+                conn.execute("INSERT INTO cache SELECT * FROM real.cache WHERE key LIKE 'polygons:%'")
+    monkeypatch.setattr(refresh, "loop", lambda _after: None)  # the app's refresh thread ends at once, fetching nothing
     db.put("police:precincts", test_police.samplePage())
     db.put("police:boundaries", test_police.sampleBoundaries())
     sample = test_speedCameras.sampleTickets(tmp_path_factory)  # before tickets is stubbed: fetched the first time only
@@ -139,7 +143,6 @@ def testBoroughCameras(run):
     assert [c["name"] for c in cameras] == [c["name"] for c in built
                                             if island.contains(shapely.geometry.Point(c["lon"], c["lat"]))]
     assert len(built) > len(cameras) > 100  # the stub puts a few just outside the district, off the shore
-    assert not db.execute("SELECT key FROM cache WHERE key LIKE 'speedCameraTickets:%'")  # dropped once the cameras are built
     most = max(c["tickets"] for c in built)
     for c in cameras:
         traffic, tickets, rank = c["body"].split("\n")
@@ -411,3 +414,31 @@ def testCitySortValues(run, monkeypatch, tmp_path_factory):
     assert measured.count(point) == len(data) + 1  # one more: loadCrime's bar scale, over the directory's one place
     assert realNearby(locations, crime.index(locations), *point)[0] > 0
     assert "(tiers ranked citywide)" in captions(app) and not app.exception
+
+
+def testNoRefreshButton(run):
+    """No control re-downloads the data: the sidebar's Refresh data button is gone."""
+    app, _asked = run()
+    assert "Refresh data" not in [b.label for b in app.button]
+
+
+def testRefreshThreadOnce(run, monkeypatch):
+    """The refresh thread starts once per process, even after Streamlit's caches are cleared and startRefresh runs again."""
+    calls, release = [], threading.Event()
+
+    def loop(after):
+        """A refresh loop that records its start and blocks until the test ends."""
+        calls.append(after)
+        release.wait(60)
+    monkeypatch.setattr(refresh, "loop", loop)
+    streamlit.cache_resource.clear()  # startRefresh already ran in an earlier test, with the fixture's stub
+    try:
+        run()
+        thread = next(t for t in threading.enumerate() if t.name == refresh.THREAD)
+        streamlit.cache_data.clear()  # as the refresh thread does after every run
+        streamlit.cache_resource.clear()
+        run()
+    finally:
+        release.set()
+    thread.join(5)
+    assert len(calls) == 1 and not thread.is_alive()

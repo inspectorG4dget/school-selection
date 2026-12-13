@@ -12,7 +12,7 @@ import db
 import geometry
 import transit
 
-TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # never cleared by the app's Refresh button
+TEST_DATA = os.path.join(os.path.dirname(db.DBPATH), "testData")  # outside the app's cache database
 SAMPLE = {"gtfs_subway": {"A", "G"}, "gtfs_busco": {"Q06", "QM21"}}  # feed -> route ids kept (Q06 is the Q6 local bus)
 NYC = shapely.geometry.box(-74.3, 40.45, -73.65, 40.95)  # lon/lat box around the five boroughs
 FAR_AWAY = (40.5, -74.25)  # southern Staten Island, nowhere near the sampled routes

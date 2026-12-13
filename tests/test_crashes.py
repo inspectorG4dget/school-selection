@@ -85,7 +85,7 @@ def testMost(sample):
 
 
 def testRecent(sample, monkeypatch, tmp_path):
-    """One download a day, filtered to pedestrian crashes in MAX_MONTHS; the previous day's copy is deleted."""
+    """One download a day, filtered to pedestrian crashes in MAX_MONTHS; an unchanged reply the next day adds no copy."""
     monkeypatch.setattr(db, "DBPATH", str(tmp_path / "test.db"))
     sent = []
 
@@ -94,9 +94,9 @@ def testRecent(sample, monkeypatch, tmp_path):
         sent.append(params)
         return types.SimpleNamespace(status_code=200, content=json.dumps(sample).encode(), raise_for_status=lambda: None)
     monkeypatch.setattr(requests, "get", fakeGet)
-    assert crashes.recent(TODAY) == [crashes.toCrash(r) for r in sample]
-    assert crashes.recent(TODAY) and len(sent) == 1  # cached for the day
-    assert f"crash_date >= '{crashes.since(crashes.MAX_MONTHS, TODAY)}'" in sent[0]["$where"]
-    tomorrow = TODAY + datetime.timedelta(days=1)
-    crashes.recent(tomorrow)
-    assert len(sent) == 2 and [k for (k,) in db.execute("SELECT key FROM cache")] == [f"crashes:{tomorrow}"]
+    today = datetime.date.today()  # copies are dated by the clock: another day's would be re-fetched on every call
+    assert crashes.recent(today) == [crashes.toCrash(r) for r in sample]
+    assert crashes.recent(today) and len(sent) == 1  # cached for the day
+    assert f"crash_date >= '{crashes.since(crashes.MAX_MONTHS, today)}'" in sent[0]["$where"]
+    crashes.recent(today + datetime.timedelta(days=1))
+    assert len(sent) == 2 and db.execute("SELECT key FROM cache") == [("crashes",)]

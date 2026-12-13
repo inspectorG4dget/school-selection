@@ -5,7 +5,7 @@
 # ---- builder: resolve the hash-pinned lockfile into /app/.venv with Poetry (Poetry itself stays out of the final image)
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 POETRY_NO_INTERACTION=1
-RUN pip install poetry==2.5.2
+RUN pip install poetry==2.5.2  # keep in step with render.yaml and .github/workflows/tests.yaml
 WORKDIR /app
 COPY pyproject.toml poetry.lock poetry.toml ./
 RUN poetry install --only main --no-root
